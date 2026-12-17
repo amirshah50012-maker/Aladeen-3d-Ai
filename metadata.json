@@ -1,0 +1,6 @@
+{
+  "name": "Aladeen 3D Story Studio",
+  "description": "Mobile-friendly 3D cartoon story animation maker with photo-to-3D character creator, GLB export/import, 3D environments, voice narration, background music, and video export.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
