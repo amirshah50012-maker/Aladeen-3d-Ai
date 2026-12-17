@@ -208,12 +208,15 @@ export interface SavedCharacterPresetEntry {
   spec: CharacterAppearanceSpec;
 }
 
+export type GraphicsQuality = 'low' | 'medium' | 'high';
+
 export interface StudioSettings {
   geminiModel: 'gemini-4-hydrogen' | 'gemini-3.5-flash-lite';
   defaultVoice: VoiceOption;
   language: 'auto' | 'roman-urdu' | 'english' | 'urdu' | 'hindi';
   resolution: '720p' | '1080p';
   fps: 24 | 30;
+  graphicsQuality: GraphicsQuality;
   autosave: boolean;
 }
 

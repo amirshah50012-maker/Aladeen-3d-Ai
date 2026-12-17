@@ -9,6 +9,7 @@ import {
   Camera,
   Eye,
   EyeOff,
+  Gauge,
   Maximize2,
   MousePointer,
   Move,
@@ -27,6 +28,7 @@ import type {
   CharacterPosition,
   ClipInfo,
   FacialExpression,
+  GraphicsQuality,
   LightingSettings,
   ModelStats,
   PlaybackStatus,
@@ -45,6 +47,13 @@ import {
   buildEnvironmentPropGroup,
   getEnvironmentConfig,
 } from '../three/environmentBuilder';
+import {
+  GRAPHICS_PROFILES,
+  clampDeltaTime,
+  dampAngle,
+  dampScalar,
+  getNextGraphicsQuality,
+} from '../three/graphicsProfiles';
 import { buildPropMeshGroup } from '../three/propsBuilder';
 import { CAMERA_PRESETS } from '../three/stageThemes';
 import { categorizeClipName } from '../utils/storySplitter';
@@ -91,6 +100,8 @@ interface Viewport3DProps {
   isStoryPlaying: boolean;
   sceneDurationSec: number;
   modelStats: ModelStats | null;
+  graphicsQuality: GraphicsQuality;
+  onGraphicsQualityChange: (quality: GraphicsQuality) => void;
   onSelectTarget: (target: SelectedStageTarget) => void;
   onGizmoModeChange: (mode: TransformGizmoMode) => void;
   onActorTransformCommit: (
@@ -115,6 +126,12 @@ interface Viewport3DProps {
   onDropGlbFile: (file: File) => void;
 }
 
+interface ResolvedActorRole {
+  clipName: string | null;
+  expr: FacialExpression;
+  isTalking: boolean;
+}
+
 interface ActorRuntime {
   actorId: string;
   specHash: string;
@@ -126,6 +143,11 @@ interface ActorRuntime {
   clips: Map<string, THREE.AnimationClip>;
   clipsList: THREE.AnimationClip[];
   activeAction: THREE.AnimationAction | null;
+  resolvedRole: ResolvedActorRole;
+  lastFaceUpdateMs: number;
+  lastAppliedExpr: FacialExpression | null;
+  lastAppliedBlink: boolean | null;
+  lastAppliedTalking: boolean | null;
   height: number;
   name: string;
   fileName?: string;
@@ -140,9 +162,64 @@ interface PropRuntime {
 
 const _targetPos = new THREE.Vector3();
 const _targetLook = new THREE.Vector3();
+const _tempBox = new THREE.Box3();
+const _tempSize = new THREE.Vector3();
+
+function applyShadowQualityToObject(root: THREE.Object3D, quality: GraphicsQuality) {
+  root.traverse((obj) => {
+    const mesh = obj as THREE.Mesh;
+    if (!mesh.isMesh) return;
+    const role = mesh.userData?.shadowCasterRole as 'primary' | 'secondary' | undefined;
+    if (quality === 'low') {
+      mesh.castShadow = false;
+    } else if (quality === 'medium') {
+      mesh.castShadow = role === 'primary';
+    } else {
+      mesh.castShadow = role === 'primary' || role === 'secondary';
+    }
+  });
+}
+
+function optimizeUploadedModelForMobile(root: THREE.Object3D) {
+  const candidates: Array<{ mesh: THREE.Mesh; volume: number }> = [];
+  root.traverse((obj) => {
+    const mesh = obj as THREE.Mesh;
+    if (!mesh.isMesh) return;
+    if (mesh.geometry) {
+      if (!mesh.geometry.boundingSphere) mesh.geometry.computeBoundingSphere();
+      if (!mesh.geometry.boundingBox) mesh.geometry.computeBoundingBox();
+    }
+    const skinned = obj as THREE.SkinnedMesh;
+    if (skinned.isSkinnedMesh) {
+      skinned.frustumCulled = true;
+    }
+    const box = mesh.geometry?.boundingBox;
+    let vol = 0;
+    if (box && !box.isEmpty()) {
+      box.getSize(_tempSize);
+      vol = _tempSize.x * _tempSize.y * _tempSize.z;
+    }
+    candidates.push({ mesh, volume: vol });
+    mesh.castShadow = false;
+    mesh.receiveShadow = true;
+  });
+
+  candidates.sort((a, b) => b.volume - a.volume);
+  candidates.forEach((item, idx) => {
+    if (idx < 3) {
+      item.mesh.userData.shadowCasterRole = 'primary';
+    } else if (idx < 12) {
+      item.mesh.userData.shadowCasterRole = 'secondary';
+    }
+  });
+}
 
 function disposeObject3D(root: THREE.Object3D) {
   root.traverse((obj) => {
+    const skinned = obj as THREE.SkinnedMesh;
+    if (skinned.isSkinnedMesh && skinned.skeleton) {
+      skinned.skeleton.dispose();
+    }
     const mesh = obj as THREE.Mesh;
     if (mesh.geometry) {
       mesh.geometry.dispose();
@@ -215,17 +292,17 @@ function collectModelStats(
 
 function normalizeAndGroundModel(root: THREE.Object3D): number {
   root.updateMatrixWorld(true);
-  const box = new THREE.Box3().setFromObject(root);
-  if (box.isEmpty()) return 1.75;
+  _tempBox.setFromObject(root);
+  if (_tempBox.isEmpty()) return 1.75;
 
-  const size = box.getSize(new THREE.Vector3());
-  const maxDim = Math.max(size.x, size.y, size.z, 0.001);
+  _tempBox.getSize(_tempSize);
+  const maxDim = Math.max(_tempSize.x, _tempSize.y, _tempSize.z, 0.001);
   const scaleFactor = 1.75 / maxDim;
 
   root.scale.multiplyScalar(scaleFactor);
   root.updateMatrixWorld(true);
 
-  const scaledBox = new THREE.Box3().setFromObject(root);
+  const scaledBox = _tempBox.setFromObject(root);
   const scaledCenter = scaledBox.getCenter(new THREE.Vector3());
 
   root.position.x -= scaledCenter.x;
@@ -233,8 +310,8 @@ function normalizeAndGroundModel(root: THREE.Object3D): number {
   root.position.y -= scaledBox.min.y;
   root.updateMatrixWorld(true);
 
-  const finalSize = new THREE.Box3().setFromObject(root).getSize(new THREE.Vector3());
-  return Math.max(0.8, finalSize.y);
+  _tempBox.setFromObject(root).getSize(_tempSize);
+  return Math.max(0.8, _tempSize.y);
 }
 
 function createContactShadowTexture(): THREE.CanvasTexture {
@@ -285,6 +362,8 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(function
     isStoryPlaying,
     sceneDurationSec,
     modelStats,
+    graphicsQuality,
+    onGraphicsQualityChange,
     onSelectTarget,
     onGizmoModeChange,
     onActorTransformCommit,
@@ -309,6 +388,7 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(function
   const sceneRef = useRef<THREE.Scene | null>(null);
   const cameraRef = useRef<THREE.PerspectiveCamera | null>(null);
   const rendererRef = useRef<THREE.WebGLRenderer | null>(null);
+  const isSoftwareGlRef = useRef<boolean>(false);
   const controlsRef = useRef<OrbitControls | null>(null);
   const transformControlsRef = useRef<TransformControls | null>(null);
 
@@ -375,6 +455,7 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(function
     actors,
     selectedTarget,
     gizmoMode,
+    graphicsQuality,
   });
   livePropsRef.current = {
     status: playbackStatus,
@@ -392,6 +473,7 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(function
     actors,
     selectedTarget,
     gizmoMode,
+    graphicsQuality,
   };
 
   const callbacksRef = useRef({
@@ -494,50 +576,110 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(function
     move: CharacterMove,
     elapsedSec: number,
     durationSec: number,
+    dtSec = 0.016,
+    instant = false,
   ) => {
     const list = livePropsRef.current.actors;
     const baseTargetX = posToWorldX(pos);
     const t = durationSec > 0 ? Math.min(1, Math.max(0, elapsedSec / durationSec)) : 0;
+    const dt = clampDeltaTime(dtSec);
 
     list.forEach((actor, idx) => {
       const rt = actorRuntimesRef.current.get(actor.id);
       if (!rt) return;
 
       const laneOffset = list.length === 1 ? 0 : (idx - (list.length - 1) / 2) * 1.1;
-      let x = actor.position[0];
-      let y = actor.position[1];
-      let z = actor.position[2];
-      let yaw = actor.rotationY;
+      let targetX = actor.position[0];
+      let targetY = actor.position[1];
+      let targetZ = actor.position[2];
+      let targetYaw = actor.rotationY;
 
       if (livePropsRef.current.isStoryPlaying || elapsedSec > 0) {
         if (move === 'enter_left') {
-          const targetX = baseTargetX + laneOffset;
-          x = THREE.MathUtils.lerp(-2.4 + laneOffset, targetX, Math.min(1, t * 1.35));
-          yaw = x < targetX - 0.03 ? Math.PI * 0.35 : 0;
+          const destX = baseTargetX + laneOffset;
+          const moveAlpha = Math.min(1, t * 1.35);
+          targetX = THREE.MathUtils.lerp(-2.4 + laneOffset, destX, moveAlpha);
+          targetYaw = moveAlpha < 0.94 ? Math.PI * 0.42 : actor.rotationY;
         } else if (move === 'walk_across') {
-          x = THREE.MathUtils.lerp(-1.5 + laneOffset * 0.6, 1.5 + laneOffset * 0.6, t);
-          yaw = Math.PI * 0.42;
+          targetX = THREE.MathUtils.lerp(-1.5 + laneOffset * 0.6, 1.5 + laneOffset * 0.6, t);
+          targetYaw = Math.PI * 0.44;
         } else if (move === 'chase') {
           const isVillain = /chor|villain|thief/i.test(actor.name);
           const lead = isVillain ? 0.95 : -0.45 * idx;
-          x = THREE.MathUtils.lerp(-2.0 + lead, 1.85 + lead, t);
-          z = Math.sin(t * Math.PI * 2 + idx) * 0.28;
-          yaw = Math.PI * 0.46;
+          targetX = THREE.MathUtils.lerp(-2.0 + lead, 1.85 + lead, t);
+          targetZ = Math.sin(t * Math.PI * 2 + idx) * 0.28;
+          targetYaw = Math.PI * 0.46 + Math.cos(t * Math.PI * 2 + idx) * 0.14;
         } else if (move === 'hop') {
-          x = baseTargetX + laneOffset;
-          y = Math.abs(Math.sin(elapsedSec * 4.2 + idx * 0.6)) * 0.28;
+          targetX = baseTargetX + laneOffset;
+          targetY = Math.abs(Math.sin(elapsedSec * 4.2 + idx * 0.6)) * 0.28;
         } else {
-          x = list.length === 1 ? baseTargetX : actor.position[0];
-          y = actor.position[1];
+          targetX = list.length === 1 ? baseTargetX : actor.position[0];
+          targetY = actor.position[1];
         }
       }
 
-      rt.holder.position.set(x, y, z);
-      rt.holder.rotation.y = yaw;
+      if (instant || dt <= 0) {
+        rt.holder.position.set(targetX, targetY, targetZ);
+        rt.holder.rotation.y = targetYaw;
+      } else {
+        const nextX = dampScalar(rt.holder.position.x, targetX, 14, dt);
+        const nextY = dampScalar(rt.holder.position.y, targetY, 18, dt);
+        const nextZ = dampScalar(rt.holder.position.z, targetZ, 14, dt);
+        const nextYaw = dampAngle(rt.holder.rotation.y, targetYaw, 10, dt);
+        rt.holder.position.set(nextX, nextY, nextZ);
+        rt.holder.rotation.y = nextYaw;
+      }
+
       rt.holder.scale.setScalar(actor.scale);
-      rt.shadowMesh.position.set(x, 0.004, z);
-      rt.shadowMesh.scale.setScalar(Math.max(0.55, 1 - y * 0.9) * actor.scale);
+      rt.shadowMesh.position.set(rt.holder.position.x, 0.004, rt.holder.position.z);
+      rt.shadowMesh.scale.setScalar(
+        Math.max(0.55, 1 - rt.holder.position.y * 0.9) * actor.scale,
+      );
     });
+  };
+
+  const applyGraphicsQualityToStage = (quality: GraphicsQuality) => {
+    const renderer = rendererRef.current;
+    const scene = sceneRef.current;
+    const container = mountRef.current;
+    const refs = stageRefs.current;
+    if (!renderer || !scene) return;
+
+    const profile = GRAPHICS_PROFILES[quality];
+    const isSoft = isSoftwareGlRef.current;
+    const nextDpr = isSoft ? 1 : Math.min(window.devicePixelRatio || 1, profile.maxPixelRatio);
+    renderer.setPixelRatio(nextDpr);
+    if (container) {
+      const w = Math.max(container.clientWidth, 100);
+      const h = Math.max(container.clientHeight, 100);
+      renderer.setSize(w, h, false);
+    }
+
+    const shadowsActive = !isSoft && profile.shadowsEnabled;
+    const nextShadowType = profile.softShadows ? THREE.PCFSoftShadowMap : THREE.PCFShadowMap;
+    if (renderer.shadowMap.enabled !== shadowsActive || renderer.shadowMap.type !== nextShadowType) {
+      renderer.shadowMap.enabled = shadowsActive;
+      renderer.shadowMap.type = nextShadowType;
+      renderer.shadowMap.needsUpdate = true;
+    }
+
+    if (refs.keyLight) {
+      refs.keyLight.castShadow = shadowsActive;
+      if (refs.keyLight.shadow.mapSize.x !== profile.shadowMapSize) {
+        refs.keyLight.shadow.map?.dispose();
+        refs.keyLight.shadow.map = null;
+        refs.keyLight.shadow.mapSize.set(profile.shadowMapSize, profile.shadowMapSize);
+        renderer.shadowMap.needsUpdate = true;
+      }
+    }
+    if (refs.rimLight) {
+      refs.rimLight.visible = profile.rimLightEnabled;
+    }
+    scene.environmentIntensity = profile.envIntensity;
+
+    actorRuntimesRef.current.forEach((rt) => applyShadowQualityToObject(rt.modelRoot, quality));
+    propRuntimesRef.current.forEach((pr) => applyShadowQualityToObject(pr.group, quality));
+    requestRenderRef.current();
   };
 
   const applyEnvironmentToScene = (
@@ -549,9 +691,22 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(function
     const refs = stageRefs.current;
     if (!scene) return;
 
+    const envKey = `${env}_${tod}`;
+    const envChanged = currentEnvKeyRef.current !== envKey;
     const cfg = getEnvironmentConfig(env, tod);
-    scene.background = new THREE.Color(cfg.skyHex);
-    scene.fog = new THREE.FogExp2(cfg.fogHex, cfg.fogDensity);
+
+    if (scene.background instanceof THREE.Color) {
+      scene.background.set(cfg.skyHex);
+    } else {
+      scene.background = new THREE.Color(cfg.skyHex);
+    }
+    if (scene.fog instanceof THREE.FogExp2) {
+      scene.fog.color.set(cfg.fogHex);
+      scene.fog.density = cfg.fogDensity;
+    } else {
+      scene.fog = new THREE.FogExp2(cfg.fogHex, cfg.fogDensity);
+    }
+
     if (refs.floorMat) refs.floorMat.color.set(cfg.floorHex);
     if (refs.keyLight) {
       refs.keyLight.color.set(lightSettings.keyColor || cfg.keyColor);
@@ -568,33 +723,40 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(function
     }
 
     if (refs.grid) {
-      scene.remove(refs.grid);
-      refs.grid.geometry.dispose();
-      const mats = Array.isArray(refs.grid.material) ? refs.grid.material : [refs.grid.material];
-      mats.forEach((m) => m.dispose());
+      if (envChanged) {
+        scene.remove(refs.grid);
+        refs.grid.geometry.dispose();
+        const mats = Array.isArray(refs.grid.material) ? refs.grid.material : [refs.grid.material];
+        mats.forEach((m) => m.dispose());
 
-      const nextGrid = new THREE.GridHelper(18, 24, cfg.gridPrimaryHex, cfg.gridSecondaryHex);
-      nextGrid.position.y = 0.001;
-      nextGrid.visible = lightSettings.showGrid;
-      const nextMats = Array.isArray(nextGrid.material) ? nextGrid.material : [nextGrid.material];
-      nextMats.forEach((m) => {
-        m.transparent = true;
-        m.opacity = env === 'studio' ? 0.45 : 0.16;
-      });
-      scene.add(nextGrid);
-      refs.grid = nextGrid;
+        const nextGrid = new THREE.GridHelper(18, 24, cfg.gridPrimaryHex, cfg.gridSecondaryHex);
+        nextGrid.position.y = 0.001;
+        nextGrid.visible = lightSettings.showGrid;
+        const nextMats = Array.isArray(nextGrid.material) ? nextGrid.material : [nextGrid.material];
+        nextMats.forEach((m) => {
+          m.transparent = true;
+          m.opacity = env === 'studio' ? 0.45 : 0.16;
+        });
+        scene.add(nextGrid);
+        refs.grid = nextGrid;
+      } else {
+        refs.grid.visible = lightSettings.showGrid;
+      }
     }
 
-    if (envPropsGroupRef.current) {
-      scene.remove(envPropsGroupRef.current);
-      disposeObject3D(envPropsGroupRef.current);
-      envPropsGroupRef.current = null;
+    if (envChanged) {
+      if (envPropsGroupRef.current) {
+        scene.remove(envPropsGroupRef.current);
+        disposeObject3D(envPropsGroupRef.current);
+        envPropsGroupRef.current = null;
+      }
+
+      const nextProps = buildEnvironmentPropGroup(env, tod);
+      scene.add(nextProps);
+      envPropsGroupRef.current = nextProps;
+      currentEnvKeyRef.current = envKey;
     }
 
-    const nextProps = buildEnvironmentPropGroup(env, tod);
-    scene.add(nextProps);
-    envPropsGroupRef.current = nextProps;
-    currentEnvKeyRef.current = `${env}_${tod}`;
     requestRenderRef.current();
   };
 
@@ -605,7 +767,7 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(function
     move: CharacterMove,
     speakerName: string | null | undefined,
     storyPlaying: boolean,
-  ): { clipName: string | null; expr: FacialExpression; isTalking: boolean } => {
+  ): ResolvedActorRole => {
     const baseTalk = /talk|speak|chat|laugh/i.test(requestedClip ?? '');
     if (!storyPlaying) {
       return { clipName: requestedClip, expr: requestedExpr, isTalking: baseTalk };
@@ -682,6 +844,7 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(function
     for (const [id, rt] of actorRuntimesRef.current.entries()) {
       if (!incomingIds.has(id)) {
         rt.mixer.stopAllAction();
+        rt.clipsList.forEach((c) => rt.mixer.uncacheClip(c));
         rt.mixer.uncacheRoot(rt.modelRoot);
         container.remove(rt.holder);
         container.remove(rt.shadowMesh);
@@ -696,6 +859,7 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(function
     const selId = livePropsRef.current.selectedTarget?.kind === 'actor'
       ? livePropsRef.current.selectedTarget.id
       : actorsList[0]?.id;
+    const currentQuality = livePropsRef.current.graphicsQuality;
 
     actorsList.forEach((actor) => {
       const specHash =
@@ -707,6 +871,7 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(function
       if (!existing || existing.specHash !== specHash) {
         if (existing) {
           existing.mixer.stopAllAction();
+          existing.clipsList.forEach((c) => existing.mixer.uncacheClip(c));
           existing.mixer.uncacheRoot(existing.modelRoot);
           container.remove(existing.holder);
           container.remove(existing.shadowMesh);
@@ -722,6 +887,7 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(function
           const cached = uploadedCacheRef.current.get(actor.id)!;
           modelRoot = cached.scene;
           clips = cached.animations;
+          optimizeUploadedModelForMobile(modelRoot);
         } else {
           const built = createCartoonCharacterFromSpec(actor.spec);
           modelRoot = built.root;
@@ -729,13 +895,9 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(function
         }
 
         modelRoot.traverse((child) => {
-          const mesh = child as THREE.Mesh;
-          if (mesh.isMesh) {
-            mesh.castShadow = true;
-            mesh.receiveShadow = true;
-          }
           child.userData.actorId = actor.id;
         });
+        applyShadowQualityToObject(modelRoot, currentQuality);
 
         const height = normalizeAndGroundModel(modelRoot);
         const holder = new THREE.Group();
@@ -771,6 +933,7 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(function
           clipArr.push(c);
         });
 
+        const lp = livePropsRef.current;
         const runtime: ActorRuntime = {
           actorId: actor.id,
           specHash,
@@ -782,6 +945,18 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(function
           clips: clipMap,
           clipsList: clipArr,
           activeAction: null,
+          resolvedRole: resolveActorSceneRole(
+            actor.name,
+            lp.activeClipName,
+            lp.expression,
+            lp.characterMove,
+            lp.activeSpeakerName,
+            lp.isStoryPlaying,
+          ),
+          lastFaceUpdateMs: 0,
+          lastAppliedExpr: null,
+          lastAppliedBlink: null,
+          lastAppliedTalking: null,
           height,
           name: actor.name,
           fileName: actor.fileName,
@@ -844,6 +1019,7 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(function
         group.traverse((c) => {
           c.userData.propId = prop.id;
         });
+        applyShadowQualityToObject(group, livePropsRef.current.graphicsQuality);
         container.add(group);
         propRuntimesRef.current.set(prop.id, { propId: prop.id, type: prop.type, group });
       } else {
@@ -887,6 +1063,9 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(function
       }
     })();
 
+    isSoftwareGlRef.current = isSoftwareGl;
+    const initProfile = GRAPHICS_PROFILES[livePropsRef.current.graphicsQuality];
+
     const width = Math.max(container.clientWidth, 300);
     const height = Math.max(container.clientHeight, 240);
 
@@ -894,15 +1073,20 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(function
       antialias: !isSoftwareGl,
       powerPreference: 'high-performance',
       alpha: false,
-      preserveDrawingBuffer: true,
+      stencil: false,
+      preserveDrawingBuffer: false,
     });
     renderer.outputColorSpace = THREE.SRGBColorSpace;
     renderer.toneMapping = THREE.ACESFilmicToneMapping;
     renderer.toneMappingExposure = 1.08;
-    renderer.setPixelRatio(isSoftwareGl ? 1 : Math.min(window.devicePixelRatio || 1, 1.75));
-    renderer.setSize(width, height);
-    renderer.shadowMap.enabled = !isSoftwareGl;
-    renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    renderer.setPixelRatio(
+      isSoftwareGl ? 1 : Math.min(window.devicePixelRatio || 1, initProfile.maxPixelRatio),
+    );
+    renderer.setSize(width, height, false);
+    renderer.shadowMap.enabled = !isSoftwareGl && initProfile.shadowsEnabled;
+    renderer.shadowMap.type = initProfile.softShadows
+      ? THREE.PCFSoftShadowMap
+      : THREE.PCFShadowMap;
     renderer.domElement.style.width = '100%';
     renderer.domElement.style.height = '100%';
     renderer.domElement.style.display = 'block';
@@ -917,6 +1101,7 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(function
     const pmremGenerator = new THREE.PMREMGenerator(renderer);
     const envRT = pmremGenerator.fromScene(new RoomEnvironment(), 0.04);
     scene.environment = envRT.texture;
+    scene.environmentIntensity = initProfile.envIntensity;
     pmremGenerator.dispose();
 
     const camera = new THREE.PerspectiveCamera(42, width / height, 0.05, 100);
@@ -995,8 +1180,8 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(function
 
     const keyLight = new THREE.DirectionalLight(0xfff3e0, 2.1);
     keyLight.position.set(3.2, 5.4, 3.6);
-    keyLight.castShadow = !isSoftwareGl;
-    keyLight.shadow.mapSize.set(1024, 1024);
+    keyLight.castShadow = !isSoftwareGl && initProfile.shadowsEnabled;
+    keyLight.shadow.mapSize.set(initProfile.shadowMapSize, initProfile.shadowMapSize);
     keyLight.shadow.camera.near = 0.5;
     keyLight.shadow.camera.far = 18;
     const d = 4.2;
@@ -1010,6 +1195,7 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(function
 
     const rimLight = new THREE.DirectionalLight(0x38bdf8, 1.5);
     rimLight.position.set(-3.0, 2.6, -3.2);
+    rimLight.visible = initProfile.rimLightEnabled;
     scene.add(rimLight);
 
     const floorGeo = new THREE.CircleGeometry(16, 48);
@@ -1101,9 +1287,18 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(function
 
     let frameId = 0;
     let disposed = false;
+    let isPageHidden = typeof document !== 'undefined' ? document.hidden : false;
     let lastTickTime = performance.now();
     let lastUiReport = 0;
     let isLoopActive = false;
+    let isStepping = false;
+    let extraRenderRequested = false;
+
+    const clearScheduledFrame = () => {
+      cancelAnimationFrame(frameId);
+      clearTimeout(frameId);
+      frameId = 0;
+    };
 
     const afterDraw = (cb: () => void) => {
       const gl = renderer.getContext() as WebGL2RenderingContext;
@@ -1111,7 +1306,7 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(function
         const sync = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
         gl.flush();
         const poll = () => {
-          if (disposed) return;
+          if (disposed || isPageHidden) return;
           const state = sync ? gl.getSyncParameter(sync, gl.SYNC_STATUS) : gl.SIGNALED;
           if (state === gl.UNSIGNALED) {
             frameId = window.setTimeout(poll, 5);
@@ -1127,29 +1322,40 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(function
     };
 
     const scheduleNext = (cb: () => void) => {
-      if (disposed) return;
+      if (disposed || isPageHidden) return;
+      clearScheduledFrame();
       if (isSoftwareGl) afterDraw(cb);
       else frameId = requestAnimationFrame(cb);
     };
 
     const stepFrame = () => {
-      if (disposed) return;
+      if (disposed || isPageHidden) {
+        isLoopActive = false;
+        isStepping = false;
+        return;
+      }
+      isStepping = true;
+      extraRenderRequested = false;
       isLoopActive = false;
 
       const now = performance.now();
       const rawDelta = Math.min((now - lastTickTime) / 1000, 0.1);
       lastTickTime = now;
+      const dt = clampDeltaTime(rawDelta, 0.05);
 
       let needsMoreFrames = false;
       const lp = livePropsRef.current;
+      const profile = GRAPHICS_PROFILES[lp.graphicsQuality];
 
       if (lp.isStoryPlaying) {
-        sceneElapsedRef.current += rawDelta;
+        sceneElapsedRef.current += dt;
         applyActorsStoryPlacement(
           lp.characterPosition,
           lp.characterMove,
           sceneElapsedRef.current,
           lp.sceneDurationSec,
+          dt,
+          false,
         );
 
         if (lp.cameraMotion !== 'static') {
@@ -1169,25 +1375,34 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(function
       }
 
       const primary = getPrimaryActorRuntime();
+      const elapsedSecNow = now * 0.001;
+      const isPlayingAnim = lp.status === 'playing';
+      const blinkNow = elapsedSecNow % 3.4 > 3.24;
+
       actorRuntimesRef.current.forEach((rt) => {
-        const role = resolveActorSceneRole(
-          rt.name,
-          lp.activeClipName,
-          lp.expression,
-          lp.characterMove,
-          lp.activeSpeakerName,
-          lp.isStoryPlaying,
-        );
-        if (lp.status === 'playing') {
-          rt.mixer.update(rawDelta * lp.speed);
-          applyFacialExpression(rt.modelRoot, role.expr, role.isTalking, now / 1000);
+        const role = rt.resolvedRole;
+        if (isPlayingAnim) {
+          rt.mixer.update(dt * lp.speed);
           needsMoreFrames = true;
-        } else {
-          applyFacialExpression(rt.modelRoot, role.expr, false, now / 1000);
+        }
+
+        const talkingActive = isPlayingAnim && role.isTalking;
+        if (
+          talkingActive ||
+          (now - rt.lastFaceUpdateMs >= profile.facialUpdateIntervalMs &&
+            (rt.lastAppliedExpr !== role.expr ||
+              rt.lastAppliedBlink !== blinkNow ||
+              rt.lastAppliedTalking !== talkingActive))
+        ) {
+          applyFacialExpression(rt.modelRoot, role.expr, talkingActive, elapsedSecNow);
+          rt.lastFaceUpdateMs = now;
+          rt.lastAppliedExpr = role.expr;
+          rt.lastAppliedBlink = blinkNow;
+          rt.lastAppliedTalking = talkingActive;
         }
       });
 
-      if (primary?.activeAction && lp.status === 'playing' && now - lastUiReport > 90) {
+      if (primary?.activeAction && isPlayingAnim && now - lastUiReport > 90) {
         lastUiReport = now;
         const clip = primary.activeAction.getClip();
         callbacksRef.current.onTimeUpdate(primary.activeAction.time, clip.duration);
@@ -1199,38 +1414,38 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(function
           camera.position.x,
           cameraTransitionRef.current.targetPos.x,
           lambda,
-          rawDelta,
+          dt,
         );
         camera.position.y = THREE.MathUtils.damp(
           camera.position.y,
           cameraTransitionRef.current.targetPos.y,
           lambda,
-          rawDelta,
+          dt,
         );
         camera.position.z = THREE.MathUtils.damp(
           camera.position.z,
           cameraTransitionRef.current.targetPos.z,
           lambda,
-          rawDelta,
+          dt,
         );
 
         controls.target.x = THREE.MathUtils.damp(
           controls.target.x,
           cameraTransitionRef.current.targetLook.x,
           lambda,
-          rawDelta,
+          dt,
         );
         controls.target.y = THREE.MathUtils.damp(
           controls.target.y,
           cameraTransitionRef.current.targetLook.y,
           lambda,
-          rawDelta,
+          dt,
         );
         controls.target.z = THREE.MathUtils.damp(
           controls.target.z,
           cameraTransitionRef.current.targetLook.z,
           lambda,
-          rawDelta,
+          dt,
         );
 
         const posDist = camera.position.distanceToSquared(cameraTransitionRef.current.targetPos);
@@ -1250,20 +1465,38 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(function
       }
 
       renderer.render(scene, camera);
+      isStepping = false;
 
-      if (needsMoreFrames) {
+      if (needsMoreFrames || extraRenderRequested) {
         isLoopActive = true;
         scheduleNext(stepFrame);
       }
     };
 
     const requestRender = () => {
-      if (disposed || isLoopActive) return;
+      if (disposed || isPageHidden) return;
+      if (isStepping) {
+        extraRenderRequested = true;
+        return;
+      }
+      if (isLoopActive) return;
       isLoopActive = true;
       lastTickTime = performance.now();
       scheduleNext(stepFrame);
     };
     requestRenderRef.current = requestRender;
+
+    const onVisibilityChange = () => {
+      isPageHidden = document.hidden;
+      if (isPageHidden) {
+        isLoopActive = false;
+        clearScheduledFrame();
+      } else {
+        lastTickTime = performance.now();
+        requestRender();
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibilityChange);
 
     const onControlsStart = () => {
       cameraTransitionRef.current.active = false;
@@ -1281,8 +1514,7 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(function
       const h = Math.max(entry.contentRect.height, 100);
       camera.aspect = w / h;
       camera.updateProjectionMatrix();
-      renderer.setSize(w, h);
-      renderer.render(scene, camera);
+      renderer.setSize(w, h, false);
       requestRender();
     });
     resizeObserver.observe(container);
@@ -1296,8 +1528,9 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(function
 
     return () => {
       disposed = true;
-      cancelAnimationFrame(frameId);
-      clearTimeout(frameId);
+      isLoopActive = false;
+      clearScheduledFrame();
+      document.removeEventListener('visibilitychange', onVisibilityChange);
       resizeObserver.disconnect();
       tc.removeEventListener('dragging-changed', onTcDraggingChanged);
       tc.removeEventListener('mouseUp', onTcMouseUp);
@@ -1313,6 +1546,8 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(function
 
       actorRuntimesRef.current.forEach((rt) => {
         rt.mixer.stopAllAction();
+        rt.clipsList.forEach((c) => rt.mixer.uncacheClip(c));
+        rt.mixer.uncacheRoot(rt.modelRoot);
         disposeObject3D(rt.modelRoot);
         rt.shadowMesh.geometry.dispose();
         (rt.shadowMesh.material as THREE.Material).dispose();
@@ -1321,6 +1556,9 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(function
 
       propRuntimesRef.current.forEach((pr) => disposeObject3D(pr.group));
       propRuntimesRef.current.clear();
+
+      uploadedCacheRef.current.forEach((cached) => disposeObject3D(cached.scene));
+      uploadedCacheRef.current.clear();
 
       if (envPropsGroupRef.current) disposeObject3D(envPropsGroupRef.current);
       floorGeo.dispose();
@@ -1373,17 +1611,23 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(function
   }, [environment, timeOfDay, lighting]);
 
   useEffect(() => {
+    applyGraphicsQualityToStage(graphicsQuality);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [graphicsQuality]);
+
+  useEffect(() => {
     sceneElapsedRef.current = 0;
     if (!isStoryPlaying) {
-      applyActorsStoryPlacement(characterPosition, 'stay', 0, sceneDurationSec);
+      applyActorsStoryPlacement(characterPosition, 'stay', 0, sceneDurationSec, 0, true);
     } else {
-      applyActorsStoryPlacement(characterPosition, characterMove, 0, sceneDurationSec);
+      applyActorsStoryPlacement(characterPosition, characterMove, 0, sceneDurationSec, 0, true);
     }
     applyCameraPreset(cameraAngle, false);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [cameraAngle, characterPosition, characterMove, isStoryPlaying, activeSceneLabel]);
 
   useEffect(() => {
+    const nowSec = performance.now() / 1000;
     actorRuntimesRef.current.forEach((rt) => {
       const role = resolveActorSceneRole(
         rt.name,
@@ -1393,15 +1637,14 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(function
         activeSpeakerName,
         isStoryPlaying,
       );
-      applyFacialExpression(
-        rt.modelRoot,
-        role.expr,
-        playbackStatus === 'playing' && role.isTalking,
-        performance.now() / 1000,
-      );
+      rt.resolvedRole = role;
+      const talkingNow = playbackStatus === 'playing' && role.isTalking;
+      applyFacialExpression(rt.modelRoot, role.expr, talkingNow, nowSec);
+      rt.lastAppliedExpr = role.expr;
+      rt.lastAppliedTalking = talkingNow;
     });
     requestRenderRef.current();
-  }, [expression, playbackStatus, activeClipName, characterMove, activeSpeakerName, isStoryPlaying]);
+  }, [expression, playbackStatus, activeClipName, characterMove, activeSpeakerName, isStoryPlaying, actors]);
 
   useEffect(() => {
     actorRuntimesRef.current.forEach((rt) => {
@@ -1413,6 +1656,7 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(function
         activeSpeakerName,
         isStoryPlaying,
       );
+      rt.resolvedRole = role;
       const targetClipName =
         role.clipName && rt.clips.has(role.clipName)
           ? role.clipName
@@ -1490,9 +1734,13 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(function
             );
           },
         );
+        const animations = gltf.animations ?? [];
+        for (const clip of animations) {
+          clip.optimize();
+        }
         uploadedCacheRef.current.set(targetActorId, {
           scene: gltf.scene,
-          animations: gltf.animations ?? [],
+          animations,
           fileName,
           fileSize,
         });
@@ -1591,6 +1839,8 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(function
         sceneObj.characterMove,
         sceneElapsedSec,
         sceneObj.duration,
+        dtSec,
+        sceneElapsedSec === 0,
       );
 
       const primary = getPrimaryActorRuntime();
@@ -1736,6 +1986,17 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(function
                 {activeSceneLabel || 'Tap any 3D object to move, rotate, or scale'}
               </div>
             </div>
+
+            <button
+              type="button"
+              onClick={() => onGraphicsQualityChange(getNextGraphicsQuality(graphicsQuality))}
+              title={`Graphics: ${GRAPHICS_PROFILES[graphicsQuality].label} (tap to switch)`}
+              aria-label={`Graphics mode ${GRAPHICS_PROFILES[graphicsQuality].shortLabel}`}
+              className="pointer-events-auto shrink-0 min-h-[42px] px-2.5 rounded-xl bg-[#0A1120]/92 hover:bg-slate-800 text-cyan-200 text-xs font-semibold flex items-center gap-1.5 border border-cyan-500/35 shadow-lg transition-colors whitespace-nowrap"
+            >
+              <Gauge className="w-3.5 h-3.5 text-cyan-400" />
+              <span>{GRAPHICS_PROFILES[graphicsQuality].shortLabel}</span>
+            </button>
 
             <button
               type="button"

@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import { GLTFExporter } from 'three/examples/jsm/exporters/GLTFExporter.js';
+import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
 import type {
   CharacterAppearanceSpec,
   CharacterPresetId,
@@ -381,6 +382,71 @@ function makeQuatTrack(
   return new THREE.QuaternionKeyframeTrack(`${nodeName}.quaternion`, times, values);
 }
 
+interface GeometryPartSpec {
+  geo: THREE.BufferGeometry;
+  pos?: [number, number, number];
+  rot?: [number, number, number];
+  scale?: [number, number, number];
+}
+
+const _partMatrix = new THREE.Matrix4();
+const _partPos = new THREE.Vector3();
+const _partEuler = new THREE.Euler();
+const _partQuat = new THREE.Quaternion();
+const _partScale = new THREE.Vector3();
+
+function mergeBakedParts(parts: GeometryPartSpec[]): THREE.BufferGeometry {
+  if (parts.length === 1 && !parts[0].pos && !parts[0].rot && !parts[0].scale) {
+    parts[0].geo.computeBoundingSphere();
+    return parts[0].geo;
+  }
+
+  const normalized: THREE.BufferGeometry[] = [];
+  for (const part of parts) {
+    const g = part.geo.index ? part.geo.toNonIndexed() : part.geo;
+    if (g !== part.geo) part.geo.dispose();
+    if (part.pos || part.rot || part.scale) {
+      _partPos.set(part.pos?.[0] ?? 0, part.pos?.[1] ?? 0, part.pos?.[2] ?? 0);
+      _partEuler.set(part.rot?.[0] ?? 0, part.rot?.[1] ?? 0, part.rot?.[2] ?? 0, 'XYZ');
+      _partQuat.setFromEuler(_partEuler);
+      _partScale.set(part.scale?.[0] ?? 1, part.scale?.[1] ?? 1, part.scale?.[2] ?? 1);
+      _partMatrix.compose(_partPos, _partQuat, _partScale);
+      g.applyMatrix4(_partMatrix);
+    }
+    normalized.push(g);
+  }
+
+  const merged = mergeGeometries(normalized, false);
+  for (const g of normalized) g.dispose();
+  if (!merged) {
+    return new THREE.BoxGeometry(0.1, 0.1, 0.1);
+  }
+  merged.computeBoundingSphere();
+  return merged;
+}
+
+function createStaticMesh(
+  geo: THREE.BufferGeometry,
+  mat: THREE.Material,
+  shadowRole?: 'primary',
+): THREE.Mesh {
+  const mesh = new THREE.Mesh(geo, mat);
+  if (shadowRole === 'primary') {
+    mesh.castShadow = true;
+    mesh.receiveShadow = true;
+    mesh.userData.shadowCasterRole = 'primary';
+  } else {
+    mesh.castShadow = false;
+    mesh.receiveShadow = false;
+  }
+  return mesh;
+}
+
+function freezeStaticTransform(obj: THREE.Object3D) {
+  obj.updateMatrix();
+  obj.matrixAutoUpdate = false;
+}
+
 export interface CartoonFaceRefs {
   leftBrow: THREE.Object3D;
   rightBrow: THREE.Object3D;
@@ -491,98 +557,101 @@ export function createCartoonCharacterFromSpec(
   torsoGroup.position.set(0, 0.82, 0);
   root.add(torsoGroup);
 
-  const belt = new THREE.Mesh(
-    new THREE.CylinderGeometry(0.205 * widthMul, 0.2 * widthMul, 0.1, 22),
+  const beltMesh = createStaticMesh(
+    new THREE.CylinderGeometry(0.205 * widthMul, 0.2 * widthMul, 0.1, 14),
     bottomMat,
   );
-  belt.position.y = 0.04;
-  belt.castShadow = true;
-  torsoGroup.add(belt);
+  beltMesh.position.y = 0.04;
+  freezeStaticTransform(beltMesh);
+  torsoGroup.add(beltMesh);
 
-  const buckle = new THREE.Mesh(new THREE.BoxGeometry(0.1, 0.072, 0.045), goldMat);
-  buckle.position.set(0, 0.04, 0.195 * widthMul);
-  torsoGroup.add(buckle);
+  const buckleMesh = createStaticMesh(new THREE.BoxGeometry(0.1, 0.072, 0.045), goldMat);
+  buckleMesh.position.set(0, 0.04, 0.195 * widthMul);
+  freezeStaticTransform(buckleMesh);
+  torsoGroup.add(buckleMesh);
 
   const topRadius = spec.outfitStyle === 'jacket' || spec.outfitStyle === 'hoodie' ? 0.245 : 0.228;
-  const chest = new THREE.Mesh(
-    new THREE.CapsuleGeometry(topRadius * widthMul * 0.9, 0.24, 12, 24),
-    topMat,
-  );
-  chest.position.y = 0.295;
-  chest.scale.set(1.06, 1.0, 0.84);
-  chest.castShadow = true;
-  chest.receiveShadow = true;
-  torsoGroup.add(chest);
+  const torsoTopParts: GeometryPartSpec[] = [
+    {
+      geo: new THREE.CapsuleGeometry(topRadius * widthMul * 0.9, 0.24, 6, 14),
+      pos: [0, 0.295, 0],
+      scale: [1.06, 1.0, 0.84],
+    },
+  ];
 
   // Smooth rounded belly silhouette for chubby builds
   if (spec.bodyBuild === 'fat' || (spec.bodyWidth ?? 1) > 1.18) {
-    const belly = new THREE.Mesh(new THREE.SphereGeometry(0.242 * widthMul, 22, 18), topMat);
-    belly.position.set(0, 0.21, 0.042 * widthMul);
-    belly.scale.set(1.04, 0.94, 0.9);
-    belly.castShadow = true;
-    torsoGroup.add(belly);
+    torsoTopParts.push({
+      geo: new THREE.SphereGeometry(0.242 * widthMul, 14, 12),
+      pos: [0, 0.21, 0.042 * widthMul],
+      scale: [1.04, 0.94, 0.9],
+    });
   }
 
-  // Outfit details (no Z-fighting cylinders)
+  const torsoAccentParts: GeometryPartSpec[] = [];
+
   if (spec.outfitStyle === 'jacket') {
     [-0.085, 0.085].forEach((lx) => {
-      const lapel = new THREE.Mesh(new THREE.BoxGeometry(0.055, 0.34, 0.045), accentMat);
-      lapel.position.set(lx * widthMul, 0.3, 0.2 * widthMul);
-      lapel.rotation.z = lx < 0 ? 0.06 : -0.06;
-      torsoGroup.add(lapel);
+      torsoAccentParts.push({
+        geo: new THREE.BoxGeometry(0.055, 0.34, 0.045),
+        pos: [lx * widthMul, 0.3, 0.2 * widthMul],
+        rot: [0, 0, lx < 0 ? 0.06 : -0.06],
+      });
     });
-
-    const collar = new THREE.Mesh(
-      new THREE.TorusGeometry(0.145 * widthMul, 0.028, 10, 20, Math.PI * 1.35),
-      accentMat,
-    );
-    collar.position.set(0, 0.51, 0.02);
-    collar.rotation.x = Math.PI / 2;
-    collar.rotation.z = -Math.PI * 0.18;
-    torsoGroup.add(collar);
+    torsoAccentParts.push({
+      geo: new THREE.TorusGeometry(0.145 * widthMul, 0.028, 6, 14, Math.PI * 1.35),
+      pos: [0, 0.51, 0.02],
+      rot: [Math.PI / 2, 0, -Math.PI * 0.18],
+    });
   } else if (spec.outfitStyle === 'hoodie') {
-    const hoodRoll = new THREE.Mesh(
-      new THREE.TorusGeometry(0.165 * widthMul, 0.048, 12, 22),
-      accentMat,
-    );
-    hoodRoll.position.set(0, 0.5, -0.04);
-    hoodRoll.rotation.x = Math.PI / 2 + 0.25;
-    torsoGroup.add(hoodRoll);
-
-    const pocket = new THREE.Mesh(
-      new THREE.BoxGeometry(0.24 * widthMul, 0.12, 0.045),
-      accentMat,
-    );
-    pocket.position.set(0, 0.18, 0.195 * widthMul);
-    torsoGroup.add(pocket);
+    torsoAccentParts.push({
+      geo: new THREE.TorusGeometry(0.165 * widthMul, 0.048, 8, 14),
+      pos: [0, 0.5, -0.04],
+      rot: [Math.PI / 2 + 0.25, 0, 0],
+    });
+    torsoAccentParts.push({
+      geo: new THREE.BoxGeometry(0.24 * widthMul, 0.12, 0.045),
+      pos: [0, 0.18, 0.195 * widthMul],
+    });
   } else if (spec.outfitStyle === 'dress' || spec.outfitStyle === 'robe') {
-    const skirt = new THREE.Mesh(
-      new THREE.CylinderGeometry(0.205 * widthMul, 0.34 * widthMul, 0.44, 24),
-      spec.outfitStyle === 'dress' ? topMat : accentMat,
-    );
-    skirt.position.y = -0.14;
-    skirt.castShadow = true;
-    torsoGroup.add(skirt);
+    const skirtSpec: GeometryPartSpec = {
+      geo: new THREE.CylinderGeometry(0.205 * widthMul, 0.34 * widthMul, 0.44, 14),
+      pos: [0, -0.14, 0],
+    };
+    if (spec.outfitStyle === 'dress') {
+      torsoTopParts.push(skirtSpec);
+    } else {
+      torsoAccentParts.push(skirtSpec);
+    }
   } else if (spec.bodyBuild !== 'fat' && (spec.bodyWidth ?? 1) <= 1.18) {
-    const chestStripe = new THREE.Mesh(
-      new THREE.CylinderGeometry(0.214 * widthMul, 0.212 * widthMul, 0.075, 22),
-      accentMat,
-    );
-    chestStripe.position.y = 0.31;
-    chestStripe.scale.set(1.06, 1.0, 0.85);
-    torsoGroup.add(chestStripe);
+    torsoAccentParts.push({
+      geo: new THREE.CylinderGeometry(0.214 * widthMul, 0.212 * widthMul, 0.075, 14),
+      pos: [0, 0.31, 0],
+      scale: [1.06, 1.0, 0.85],
+    });
+  }
+
+  const torsoBodyMesh = createStaticMesh(mergeBakedParts(torsoTopParts), topMat, 'primary');
+  freezeStaticTransform(torsoBodyMesh);
+  torsoGroup.add(torsoBodyMesh);
+
+  if (torsoAccentParts.length > 0) {
+    const torsoAccentMesh = createStaticMesh(mergeBakedParts(torsoAccentParts), accentMat);
+    freezeStaticTransform(torsoAccentMesh);
+    torsoGroup.add(torsoAccentMesh);
   }
 
   // Animal tail if cat or bear
   if (spec.species === 'cat' || spec.species === 'bear') {
-    const tail = new THREE.Mesh(
+    const tail = createStaticMesh(
       spec.species === 'cat'
-        ? new THREE.CylinderGeometry(0.032, 0.025, 0.55, 10)
-        : new THREE.SphereGeometry(0.09, 12, 10),
+        ? new THREE.CylinderGeometry(0.032, 0.025, 0.55, 8)
+        : new THREE.SphereGeometry(0.09, 10, 8),
       skinMat,
     );
     tail.position.set(0, spec.species === 'cat' ? 0.14 : 0.06, -0.26 * widthMul);
     if (spec.species === 'cat') tail.rotation.x = -0.9;
+    freezeStaticTransform(tail);
     torsoGroup.add(tail);
   }
 
@@ -596,9 +665,9 @@ export function createCartoonCharacterFromSpec(
 
     const capeGeo = new THREE.BoxGeometry(0.44 * widthMul, 0.64, 0.03);
     capeGeo.translate(0, -0.32, 0);
-    const capeMesh = new THREE.Mesh(capeGeo, accentMat);
+    const capeMesh = createStaticMesh(capeGeo, accentMat, 'primary');
     capeMesh.rotation.x = 0.14;
-    capeMesh.castShadow = true;
+    freezeStaticTransform(capeMesh);
     capeGroup.add(capeMesh);
   } else if (spec.accessory === 'backpack') {
     const packGroup = new THREE.Group();
@@ -606,8 +675,8 @@ export function createCartoonCharacterFromSpec(
     packGroup.position.set(0, 0.32, -0.25 * widthMul);
     torsoGroup.add(packGroup);
 
-    const pack = new THREE.Mesh(new THREE.BoxGeometry(0.28, 0.34, 0.16), accentMat);
-    pack.castShadow = true;
+    const pack = createStaticMesh(new THREE.BoxGeometry(0.28, 0.34, 0.16), accentMat, 'primary');
+    freezeStaticTransform(pack);
     packGroup.add(pack);
   }
 
@@ -618,84 +687,115 @@ export function createCartoonCharacterFromSpec(
   headGroup.scale.setScalar(headScale);
   torsoGroup.add(headGroup);
 
-  const neck = new THREE.Mesh(new THREE.CylinderGeometry(0.08, 0.09, 0.12, 14), skinMat);
-  neck.position.y = 0.03;
-  headGroup.add(neck);
-
-  const head = new THREE.Mesh(new THREE.SphereGeometry(0.245, 28, 22), skinMat);
-  head.position.y = 0.255;
-  if (spec.faceShape === 'round') {
-    head.scale.set(1.08, 0.98, 1.02);
-  } else if (spec.faceShape === 'square') {
-    head.scale.set(1.04, 1.02, 0.92);
-  } else {
-    head.scale.set(0.96, 1.08, 0.96);
-  }
-  head.castShadow = true;
-  head.receiveShadow = true;
-  headGroup.add(head);
+  const headSkinParts: GeometryPartSpec[] = [
+    {
+      geo: new THREE.CylinderGeometry(0.08, 0.09, 0.12, 10),
+      pos: [0, 0.03, 0],
+    },
+    {
+      geo: new THREE.SphereGeometry(0.245, 18, 14),
+      pos: [0, 0.255, 0],
+      scale:
+        spec.faceShape === 'round'
+          ? [1.08, 0.98, 1.02]
+          : spec.faceShape === 'square'
+            ? [1.04, 1.02, 0.92]
+            : [0.96, 1.08, 0.96],
+    },
+  ];
 
   // Ears (human vs cat vs bear)
   [-0.24, 0.24].forEach((ex, idx) => {
     if (spec.species === 'cat') {
-      const catEar = new THREE.Mesh(new THREE.ConeGeometry(0.075, 0.17, 6), skinMat);
-      catEar.position.set(ex * 0.62, 0.49, 0.02);
-      catEar.rotation.z = idx === 0 ? 0.32 : -0.32;
-      headGroup.add(catEar);
+      headSkinParts.push({
+        geo: new THREE.ConeGeometry(0.075, 0.17, 6),
+        pos: [ex * 0.62, 0.49, 0.02],
+        rot: [0, 0, idx === 0 ? 0.32 : -0.32],
+      });
     } else if (spec.species === 'bear') {
-      const bearEar = new THREE.Mesh(new THREE.SphereGeometry(0.082, 12, 10), skinMat);
-      bearEar.position.set(ex * 0.72, 0.47, 0.0);
-      headGroup.add(bearEar);
+      headSkinParts.push({
+        geo: new THREE.SphereGeometry(0.082, 10, 8),
+        pos: [ex * 0.72, 0.47, 0.0],
+      });
     } else {
-      const ear = new THREE.Mesh(new THREE.SphereGeometry(0.052, 12, 10), skinMat);
-      ear.position.set(ex, 0.25, 0.0);
-      ear.scale.set(0.65, 1.0, 0.8);
-      headGroup.add(ear);
+      headSkinParts.push({
+        geo: new THREE.SphereGeometry(0.052, 8, 8),
+        pos: [ex, 0.25, 0.0],
+        scale: [0.65, 1.0, 0.8],
+      });
     }
   });
 
-  // Animal snout or human nose
-  if (spec.species === 'cat' || spec.species === 'bear') {
-    const snout = new THREE.Mesh(new THREE.SphereGeometry(0.095, 14, 12), blushMat);
-    snout.position.set(0, 0.19, 0.22);
-    snout.scale.set(1.15, 0.82, 0.8);
-    headGroup.add(snout);
+  const isAnimal = spec.species === 'cat' || spec.species === 'bear';
+  if (!isAnimal) {
+    headSkinParts.push({
+      geo: new THREE.SphereGeometry(0.031 * noseScale, 10, 8),
+      pos: [0, 0.22, 0.242 + (noseScale - 1) * 0.015],
+      scale: [0.95, 0.82, 1.05],
+    });
+  } else {
+    const nose = createStaticMesh(new THREE.SphereGeometry(0.031 * noseScale, 10, 8), pupilMat);
+    nose.position.set(0, 0.22, 0.242 + (noseScale - 1) * 0.015);
+    nose.scale.set(0.95, 0.82, 1.05);
+    freezeStaticTransform(nose);
+    headGroup.add(nose);
   }
 
-  const isAnimal = spec.species === 'cat' || spec.species === 'bear';
-  const nose = new THREE.Mesh(new THREE.SphereGeometry(0.031 * noseScale, 12, 10), isAnimal ? pupilMat : skinMat);
-  nose.position.set(0, 0.22, 0.242 + (noseScale - 1) * 0.015);
-  nose.scale.set(0.95, 0.82, 1.05);
-  headGroup.add(nose);
+  const headSkinMesh = createStaticMesh(mergeBakedParts(headSkinParts), skinMat, 'primary');
+  freezeStaticTransform(headSkinMesh);
+  headGroup.add(headSkinMesh);
 
-  [-0.125, 0.125].forEach((cx) => {
-    const cheek = new THREE.Mesh(new THREE.SphereGeometry(0.04, 10, 8), blushMat);
-    cheek.position.set(cx, 0.195, 0.2);
-    cheek.scale.set(1.2, 0.7, 0.4);
-    headGroup.add(cheek);
-  });
+  // Merged cheeks + optional snout
+  const blushParts: GeometryPartSpec[] = [
+    {
+      geo: new THREE.SphereGeometry(0.04, 8, 6),
+      pos: [-0.125, 0.195, 0.2],
+      scale: [1.2, 0.7, 0.4],
+    },
+    {
+      geo: new THREE.SphereGeometry(0.04, 8, 6),
+      pos: [0.125, 0.195, 0.2],
+      scale: [1.2, 0.7, 0.4],
+    },
+  ];
+  if (isAnimal) {
+    blushParts.push({
+      geo: new THREE.SphereGeometry(0.095, 10, 8),
+      pos: [0, 0.19, 0.22],
+      scale: [1.15, 0.82, 0.8],
+    });
+  }
+  const blushMesh = createStaticMesh(mergeBakedParts(blushParts), blushMat);
+  freezeStaticTransform(blushMesh);
+  headGroup.add(blushMesh);
+
+  // Shared optimized eye geometries across left & right eye
+  const eyeWhiteGeo = mergeBakedParts([
+    { geo: new THREE.SphereGeometry(0.05, 10, 8), scale: [0.95, 1.15, 0.55] },
+    { geo: new THREE.SphereGeometry(0.008, 6, 6), pos: [0.011, 0.014, 0.036] },
+  ]);
+  const irisGeo = new THREE.SphereGeometry(0.03, 8, 8);
+  const pupilGeo = new THREE.SphereGeometry(0.017, 8, 6);
 
   const buildEye = (name: string, xPos: number) => {
     const eyeGroup = new THREE.Group();
     eyeGroup.name = name;
     eyeGroup.position.set(xPos, 0.275, 0.205);
 
-    const sclera = new THREE.Mesh(new THREE.SphereGeometry(0.05, 14, 12), eyeWhiteMat);
-    sclera.scale.set(0.95, 1.15, 0.55);
-    eyeGroup.add(sclera);
+    const eyeWhite = createStaticMesh(eyeWhiteGeo, eyeWhiteMat);
+    freezeStaticTransform(eyeWhite);
+    eyeGroup.add(eyeWhite);
 
-    const iris = new THREE.Mesh(new THREE.SphereGeometry(0.03, 12, 10), irisMat);
+    const iris = createStaticMesh(irisGeo, irisMat);
     iris.position.set(0, 0, 0.02);
     iris.scale.set(1, 1.1, 0.55);
+    freezeStaticTransform(iris);
     eyeGroup.add(iris);
 
-    const pupil = new THREE.Mesh(new THREE.SphereGeometry(0.017, 10, 8), pupilMat);
+    const pupil = createStaticMesh(pupilGeo, pupilMat);
     pupil.position.set(0, 0, 0.03);
+    freezeStaticTransform(pupil);
     eyeGroup.add(pupil);
-
-    const highlight = new THREE.Mesh(new THREE.SphereGeometry(0.008, 8, 8), eyeWhiteMat);
-    highlight.position.set(0.011, 0.014, 0.036);
-    eyeGroup.add(highlight);
 
     headGroup.add(eyeGroup);
     return eyeGroup;
@@ -704,11 +804,13 @@ export function createCartoonCharacterFromSpec(
   const leftEye = buildEye('LeftEyeGroup', 0.088);
   const rightEye = buildEye('RightEyeGroup', -0.088);
 
+  const browGeo = new THREE.BoxGeometry(0.082, 0.018, 0.024);
   const buildBrow = (name: string, xPos: number) => {
     const browGroup = new THREE.Group();
     browGroup.name = name;
     browGroup.position.set(xPos, 0.348, 0.215);
-    const browMesh = new THREE.Mesh(new THREE.BoxGeometry(0.082, 0.018, 0.024), hairMat);
+    const browMesh = createStaticMesh(browGeo, hairMat);
+    freezeStaticTransform(browMesh);
     browGroup.add(browMesh);
     headGroup.add(browGroup);
     return browGroup;
@@ -717,32 +819,17 @@ export function createCartoonCharacterFromSpec(
   const rightBrow = buildBrow('RightBrowGroup', -0.088);
 
   if (spec.glasses) {
-    const glassesGroup = new THREE.Group();
-    glassesGroup.name = 'GlassesGroup';
-    glassesGroup.position.set(0, 0.275, 0.238);
-    [-0.088, 0.088].forEach((gx) => {
-      const rim = new THREE.Mesh(new THREE.TorusGeometry(0.06, 0.009, 8, 20), glassesMat);
-      rim.position.x = gx;
-      glassesGroup.add(rim);
-    });
-    const bridge = new THREE.Mesh(new THREE.BoxGeometry(0.06, 0.012, 0.012), glassesMat);
-    glassesGroup.add(bridge);
-    headGroup.add(glassesGroup);
-  }
-
-  if (spec.facialHair === 'mustache' || spec.facialHair === 'beard') {
-    const mustache = new THREE.Mesh(new THREE.BoxGeometry(0.15, 0.03, 0.042), hairMat);
-    mustache.position.set(0, 0.17, 0.232);
-    headGroup.add(mustache);
-  }
-  if (spec.facialHair === 'beard') {
-    const beard = new THREE.Mesh(
-      new THREE.SphereGeometry(0.225, 18, 14, 0, Math.PI * 2, Math.PI * 0.56, Math.PI * 0.44),
-      hairMat,
+    const glassesMesh = createStaticMesh(
+      mergeBakedParts([
+        { geo: new THREE.TorusGeometry(0.06, 0.009, 6, 14), pos: [-0.088, 0.275, 0.238] },
+        { geo: new THREE.TorusGeometry(0.06, 0.009, 6, 14), pos: [0.088, 0.275, 0.238] },
+        { geo: new THREE.BoxGeometry(0.06, 0.012, 0.012), pos: [0, 0.275, 0.238] },
+      ]),
+      glassesMat,
     );
-    beard.position.set(0, 0.22, 0.028);
-    beard.scale.set(1.02, 1.0, 0.96);
-    headGroup.add(beard);
+    glassesMesh.name = 'GlassesGroup';
+    freezeStaticTransform(glassesMesh);
+    headGroup.add(glassesMesh);
   }
 
   const jawGroup = new THREE.Group();
@@ -750,53 +837,63 @@ export function createCartoonCharacterFromSpec(
   jawGroup.position.set(0, 0.135, 0.215);
   headGroup.add(jawGroup);
 
-  const mouthBar = new THREE.Mesh(new THREE.BoxGeometry(0.09, 0.022, 0.03), pupilMat);
+  const mouthBar = createStaticMesh(new THREE.BoxGeometry(0.09, 0.022, 0.03), pupilMat);
   mouthBar.position.set(0, 0, 0.008);
   jawGroup.add(mouthBar);
 
-  const smileCurve = new THREE.Mesh(
-    new THREE.TorusGeometry(0.048, 0.01, 8, 16, Math.PI),
+  const smileCurve = createStaticMesh(
+    new THREE.TorusGeometry(0.048, 0.01, 6, 12, Math.PI),
     pupilMat,
   );
   smileCurve.rotation.z = Math.PI;
   smileCurve.position.set(0, 0.016, 0.01);
   jawGroup.add(smileCurve);
 
-  const hairGroup = new THREE.Group();
-  hairGroup.name = 'HairGroup';
-  headGroup.add(hairGroup);
+  // Merge all static hair + facial hair parts matching hairMat into 1 draw call
+  const hairMatParts: GeometryPartSpec[] = [];
+  const headAccentParts: GeometryPartSpec[] = [];
+
+  if (spec.facialHair === 'mustache' || spec.facialHair === 'beard') {
+    hairMatParts.push({
+      geo: new THREE.BoxGeometry(0.15, 0.03, 0.042),
+      pos: [0, 0.17, 0.232],
+    });
+  }
+  if (spec.facialHair === 'beard') {
+    hairMatParts.push({
+      geo: new THREE.SphereGeometry(0.225, 14, 10, 0, Math.PI * 2, Math.PI * 0.56, Math.PI * 0.44),
+      pos: [0, 0.22, 0.028],
+      scale: [1.02, 1.0, 0.96],
+    });
+  }
 
   if (spec.hairStyle !== 'bald' && spec.species === 'human') {
     if (spec.hairStyle === 'hijab') {
-      const wrap = new THREE.Mesh(
-        new THREE.SphereGeometry(0.268, 22, 18, 0, Math.PI * 2, 0, Math.PI * 0.72),
-        accentMat,
+      headAccentParts.push(
+        {
+          geo: new THREE.SphereGeometry(0.268, 16, 12, 0, Math.PI * 2, 0, Math.PI * 0.72),
+          pos: [0, 0.26, -0.02],
+          rot: [-0.22, 0, 0],
+        },
+        {
+          geo: new THREE.CylinderGeometry(0.22, 0.27, 0.24, 14),
+          pos: [0, 0.05, -0.02],
+        },
       );
-      wrap.position.set(0, 0.26, -0.02);
-      wrap.rotation.x = -0.22;
-      wrap.castShadow = true;
-      hairGroup.add(wrap);
-
-      const drape = new THREE.Mesh(new THREE.CylinderGeometry(0.22, 0.27, 0.24, 18), accentMat);
-      drape.position.set(0, 0.05, -0.02);
-      hairGroup.add(drape);
     } else {
-      const hairCap = new THREE.Mesh(
-        new THREE.SphereGeometry(0.258, 22, 16, 0, Math.PI * 2, 0, Math.PI * 0.56),
-        hairMat,
-      );
-      hairCap.position.set(0, 0.27, -0.015);
-      hairCap.rotation.x = -0.2;
-      hairCap.castShadow = true;
-      hairGroup.add(hairCap);
+      hairMatParts.push({
+        geo: new THREE.SphereGeometry(0.258, 16, 10, 0, Math.PI * 2, 0, Math.PI * 0.56),
+        pos: [0, 0.27, -0.015],
+        rot: [-0.2, 0, 0],
+      });
 
       if (spec.hairStyle === 'short_spiky') {
         for (let i = -2; i <= 2; i++) {
-          const spike = new THREE.Mesh(new THREE.ConeGeometry(0.065, 0.16, 10), hairMat);
-          spike.position.set(i * 0.065, 0.5, 0.06 - Math.abs(i) * 0.02);
-          spike.rotation.x = 0.45;
-          spike.rotation.z = -i * 0.18;
-          hairGroup.add(spike);
+          hairMatParts.push({
+            geo: new THREE.ConeGeometry(0.065, 0.16, 7),
+            pos: [i * 0.065, 0.5, 0.06 - Math.abs(i) * 0.02],
+            rot: [0.45, 0, -i * 0.18],
+          });
         }
       } else if (spec.hairStyle === 'curly_afro') {
         [
@@ -807,58 +904,70 @@ export function createCartoonCharacterFromSpec(
           [0.22, 0.32, -0.04],
           [0, 0.44, -0.17],
         ].forEach(([px, py, pz]) => {
-          const puff = new THREE.Mesh(new THREE.SphereGeometry(0.125, 14, 12), hairMat);
-          puff.position.set(px, py, pz);
-          puff.castShadow = true;
-          hairGroup.add(puff);
+          hairMatParts.push({
+            geo: new THREE.SphereGeometry(0.125, 10, 8),
+            pos: [px, py, pz],
+          });
         });
       } else if (spec.hairStyle === 'long_flowing') {
-        const backHair = new THREE.Mesh(new THREE.BoxGeometry(0.46, 0.48, 0.18), hairMat);
-        backHair.position.set(0, 0.14, -0.16);
-        backHair.castShadow = true;
-        hairGroup.add(backHair);
-
+        hairMatParts.push({
+          geo: new THREE.BoxGeometry(0.46, 0.48, 0.18),
+          pos: [0, 0.14, -0.16],
+        });
         [-0.21, 0.21].forEach((sx) => {
-          const sideLock = new THREE.Mesh(
-            new THREE.CylinderGeometry(0.055, 0.04, 0.38, 10),
-            hairMat,
-          );
-          sideLock.position.set(sx, 0.16, 0.04);
-          hairGroup.add(sideLock);
+          hairMatParts.push({
+            geo: new THREE.CylinderGeometry(0.055, 0.04, 0.38, 8),
+            pos: [sx, 0.16, 0.04],
+          });
         });
       } else if (spec.hairStyle === 'bob') {
-        const bobBack = new THREE.Mesh(new THREE.CylinderGeometry(0.26, 0.28, 0.24, 18), hairMat);
-        bobBack.position.set(0, 0.2, -0.05);
-        hairGroup.add(bobBack);
+        hairMatParts.push({
+          geo: new THREE.CylinderGeometry(0.26, 0.28, 0.24, 14),
+          pos: [0, 0.2, -0.05],
+        });
       } else if (spec.hairStyle === 'cap') {
-        const capDome = new THREE.Mesh(
-          new THREE.SphereGeometry(0.265, 20, 14, 0, Math.PI * 2, 0, Math.PI * 0.48),
-          accentMat,
+        headAccentParts.push(
+          {
+            geo: new THREE.SphereGeometry(0.265, 14, 10, 0, Math.PI * 2, 0, Math.PI * 0.48),
+            pos: [0, 0.29, 0],
+          },
+          {
+            geo: new THREE.CylinderGeometry(0.22, 0.24, 0.03, 12, 1, false, -Math.PI * 0.4, Math.PI * 0.8),
+            pos: [0, 0.35, 0.14],
+            rot: [0.18, 0, 0],
+          },
         );
-        capDome.position.set(0, 0.29, 0);
-        hairGroup.add(capDome);
-
-        const visor = new THREE.Mesh(
-          new THREE.CylinderGeometry(0.22, 0.24, 0.03, 16, 1, false, -Math.PI * 0.4, Math.PI * 0.8),
-          accentMat,
-        );
-        visor.position.set(0, 0.35, 0.14);
-        visor.rotation.x = 0.18;
-        hairGroup.add(visor);
       }
     }
   }
 
+  if (hairMatParts.length > 0) {
+    const hairMesh = createStaticMesh(mergeBakedParts(hairMatParts), hairMat);
+    hairMesh.name = 'HairGroup';
+    freezeStaticTransform(hairMesh);
+    headGroup.add(hairMesh);
+  }
+  if (headAccentParts.length > 0) {
+    const headwearMesh = createStaticMesh(mergeBakedParts(headAccentParts), accentMat);
+    headwearMesh.name = 'HeadwearMesh';
+    freezeStaticTransform(headwearMesh);
+    headGroup.add(headwearMesh);
+  }
+
   if (spec.hairStyle === 'crown' || spec.accessory === 'crown') {
-    const crownBase = new THREE.Mesh(new THREE.CylinderGeometry(0.16, 0.15, 0.08, 16), goldMat);
-    crownBase.position.set(0, 0.51, 0);
-    hairGroup.add(crownBase);
+    const crownParts: GeometryPartSpec[] = [
+      { geo: new THREE.CylinderGeometry(0.16, 0.15, 0.08, 12), pos: [0, 0.51, 0] },
+    ];
     for (let i = 0; i < 5; i++) {
       const a = (i / 5) * Math.PI * 2;
-      const tip = new THREE.Mesh(new THREE.ConeGeometry(0.035, 0.08, 8), goldMat);
-      tip.position.set(Math.cos(a) * 0.13, 0.57, Math.sin(a) * 0.13);
-      hairGroup.add(tip);
+      crownParts.push({
+        geo: new THREE.ConeGeometry(0.035, 0.08, 6),
+        pos: [Math.cos(a) * 0.13, 0.57, Math.sin(a) * 0.13],
+      });
     }
+    const crownMesh = createStaticMesh(mergeBakedParts(crownParts), goldMat);
+    freezeStaticTransform(crownMesh);
+    headGroup.add(crownMesh);
   }
 
   const buildArm = (name: string, side: 1 | -1) => {
@@ -866,24 +975,41 @@ export function createCartoonCharacterFromSpec(
     armGroup.name = name;
     armGroup.position.set(side * (0.265 * widthMul), 0.48, 0);
 
-    const shoulderCap = new THREE.Mesh(new THREE.SphereGeometry(0.075, 12, 10), topMat);
-    shoulderCap.castShadow = true;
-    armGroup.add(shoulderCap);
+    const upperArmMesh = createStaticMesh(
+      mergeBakedParts([
+        { geo: new THREE.SphereGeometry(0.075, 10, 8) },
+        { geo: new THREE.CapsuleGeometry(0.066, 0.18, 4, 10), pos: [0, -0.13, 0] },
+      ]),
+      topMat,
+      'primary',
+    );
+    freezeStaticTransform(upperArmMesh);
+    armGroup.add(upperArmMesh);
 
-    const sleeve = new THREE.Mesh(new THREE.CapsuleGeometry(0.066, 0.18, 8, 12), topMat);
-    sleeve.position.y = -0.13;
-    sleeve.castShadow = true;
-    armGroup.add(sleeve);
+    if (spec.outfitStyle === 'tshirt') {
+      const forearmHandMesh = createStaticMesh(
+        mergeBakedParts([
+          { geo: new THREE.CylinderGeometry(0.056, 0.048, 0.18, 10), pos: [0, -0.32, 0] },
+          { geo: new THREE.SphereGeometry(0.062, 10, 8), pos: [0, -0.44, 0] },
+        ]),
+        skinMat,
+      );
+      freezeStaticTransform(forearmHandMesh);
+      armGroup.add(forearmHandMesh);
+    } else {
+      const forearm = createStaticMesh(
+        new THREE.CylinderGeometry(0.056, 0.048, 0.18, 10),
+        accentMat,
+      );
+      forearm.position.y = -0.32;
+      freezeStaticTransform(forearm);
+      armGroup.add(forearm);
 
-    const forearmMat = spec.outfitStyle === 'tshirt' ? skinMat : accentMat;
-    const forearm = new THREE.Mesh(new THREE.CylinderGeometry(0.056, 0.048, 0.18, 12), forearmMat);
-    forearm.position.y = -0.32;
-    forearm.castShadow = true;
-    armGroup.add(forearm);
-
-    const hand = new THREE.Mesh(new THREE.SphereGeometry(0.062, 12, 10), skinMat);
-    hand.position.y = -0.44;
-    armGroup.add(hand);
+      const hand = createStaticMesh(new THREE.SphereGeometry(0.062, 10, 8), skinMat);
+      hand.position.y = -0.44;
+      freezeStaticTransform(hand);
+      armGroup.add(hand);
+    }
 
     return armGroup;
   };
@@ -899,38 +1025,33 @@ export function createCartoonCharacterFromSpec(
     legGroup.name = name;
     legGroup.position.set(side * (0.115 * Math.min(1.2, widthMul)), 0.82, 0);
 
-    const thigh = new THREE.Mesh(
-      new THREE.CapsuleGeometry(0.078 * legThickMul, 0.24, 8, 12),
+    const legMainMesh = createStaticMesh(
+      mergeBakedParts([
+        { geo: new THREE.CapsuleGeometry(0.078 * legThickMul, 0.24, 4, 10), pos: [0, -0.22, 0] },
+        { geo: new THREE.CylinderGeometry(0.072 * legThickMul, 0.064 * legThickMul, 0.26, 10), pos: [0, -0.52, 0] },
+      ]),
       bottomMat,
+      'primary',
     );
-    thigh.position.y = -0.22;
-    thigh.castShadow = true;
-    legGroup.add(thigh);
+    freezeStaticTransform(legMainMesh);
+    legGroup.add(legMainMesh);
 
-    const shin = new THREE.Mesh(
-      new THREE.CylinderGeometry(0.072 * legThickMul, 0.064 * legThickMul, 0.26, 12),
-      bottomMat,
-    );
-    shin.position.y = -0.52;
-    shin.castShadow = true;
-    legGroup.add(shin);
-
-    const boot = new THREE.Mesh(
-      new THREE.CapsuleGeometry(0.068 * legThickMul, 0.11, 8, 12),
+    const boot = createStaticMesh(
+      new THREE.CapsuleGeometry(0.068 * legThickMul, 0.11, 4, 10),
       shoeMat,
     );
     boot.rotation.x = Math.PI / 2;
     boot.position.set(0, -0.75, 0.045);
-    boot.castShadow = true;
-    boot.receiveShadow = true;
+    freezeStaticTransform(boot);
     legGroup.add(boot);
 
-    const sole = new THREE.Mesh(
-      new THREE.CylinderGeometry(0.072 * legThickMul, 0.076 * legThickMul, 0.03, 14),
+    const sole = createStaticMesh(
+      new THREE.CylinderGeometry(0.072 * legThickMul, 0.076 * legThickMul, 0.03, 10),
       accentMat,
     );
     sole.scale.set(1.0, 1.0, 1.55);
     sole.position.set(0, -0.805, 0.045);
+    freezeStaticTransform(sole);
     legGroup.add(sole);
 
     return legGroup;
@@ -1056,22 +1177,27 @@ export function createCartoonCharacterFromSpec(
     makeQuatTrack('RightArmGroup', [0, 0.7, 1.4], [[0.05, 0, -0.16], [0.02, 0, -0.2], [0.05, 0, -0.16]]),
   ]);
 
+  const clips = [
+    idleClip,
+    walkClip,
+    runClip,
+    jumpClip,
+    sitClip,
+    standClip,
+    talkClip,
+    laughClip,
+    cryClip,
+    fightClip,
+    danceClip,
+    waveClip,
+  ];
+  for (const clip of clips) {
+    clip.optimize();
+  }
+
   return {
     root,
-    clips: [
-      idleClip,
-      walkClip,
-      runClip,
-      jumpClip,
-      sitClip,
-      standClip,
-      talkClip,
-      laughClip,
-      cryClip,
-      fightClip,
-      danceClip,
-      waveClip,
-    ],
+    clips,
   };
 }
 

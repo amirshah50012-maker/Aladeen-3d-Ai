@@ -7,8 +7,10 @@ import {
   inferEnvironment,
   splitStoryIntoScenes,
 } from '../storySplitter.js';
+import * as THREE from 'three';
 import {
   createSampleMotuPatluProject,
+  DEFAULT_STUDIO_SETTINGS,
   parseImportedProjectJson,
   serializeProjectToJson,
 } from '../localStorageDb.js';
@@ -20,7 +22,18 @@ import {
   type UndoRedoHistory,
 } from '../undoRedo.js';
 import { createPropObjectData } from '../../three/propsBuilder.js';
-import { DEFAULT_CHARACTER_SPEC } from '../../three/cartoonCharacterBuilder.js';
+import {
+  createCartoonCharacterFromSpec,
+  DEFAULT_CHARACTER_SPEC,
+} from '../../three/cartoonCharacterBuilder.js';
+import {
+  GRAPHICS_PROFILES,
+  clampDeltaTime,
+  dampAngle,
+  dampScalar,
+  getNextGraphicsQuality,
+  shortestAngleDelta,
+} from '../../three/graphicsProfiles.js';
 import type { ClipInfo } from '../../types/studio.js';
 
 const RIG_CLIPS: ClipInfo[] = [
@@ -130,4 +143,119 @@ test('Project JSON export and import roundtrip preserves scenes, actors, and pro
   assert.equal(restored.scenes.length, sample.scenes.length);
   assert.equal(restored.actors?.length, sample.actors?.length);
   assert.equal(restored.props?.length, sample.props?.length);
+});
+
+test('Graphics quality profiles configure low/medium/high mobile budgets cleanly', () => {
+  assert.equal(GRAPHICS_PROFILES.low.shadowsEnabled, false);
+  assert.equal(GRAPHICS_PROFILES.low.rimLightEnabled, false);
+  assert.equal(GRAPHICS_PROFILES.low.maxPixelRatio, 1.0);
+
+  assert.equal(GRAPHICS_PROFILES.medium.shadowsEnabled, true);
+  assert.equal(GRAPHICS_PROFILES.medium.softShadows, false);
+  assert.equal(GRAPHICS_PROFILES.medium.shadowMapSize, 512);
+  assert.equal(GRAPHICS_PROFILES.medium.maxPixelRatio, 1.25);
+
+  assert.equal(GRAPHICS_PROFILES.high.shadowsEnabled, true);
+  assert.equal(GRAPHICS_PROFILES.high.softShadows, true);
+  assert.equal(GRAPHICS_PROFILES.high.shadowMapSize, 1024);
+  assert.equal(GRAPHICS_PROFILES.high.maxPixelRatio, 2.0);
+
+  assert.equal(getNextGraphicsQuality('low'), 'medium');
+  assert.equal(getNextGraphicsQuality('medium'), 'high');
+  assert.equal(getNextGraphicsQuality('high'), 'low');
+  assert.ok(['low', 'medium', 'high'].includes(DEFAULT_STUDIO_SETTINGS.graphicsQuality));
+});
+
+test('Kinematic damping & shortest-angle turning prevent snap jumps across -PI/+PI', () => {
+  assert.equal(clampDeltaTime(-1), 0);
+  assert.equal(clampDeltaTime(Number.NaN), 0);
+  assert.equal(clampDeltaTime(0.4), 0.05);
+  assert.equal(clampDeltaTime(0.016), 0.016);
+
+  // Shortest turn from -3.0 rad to +3.0 rad should go backward ~ -0.283 rad, not +6.0 rad
+  const delta = shortestAngleDelta(-3.0, 3.0);
+  assert.ok(delta < 0 && Math.abs(delta) < 0.35);
+
+  const turned = dampAngle(-3.0, 3.0, 10, 0.016);
+  assert.ok(turned < -3.0 && turned > -3.35);
+
+  const moved = dampScalar(0, 10, 8, 0.016);
+  assert.ok(moved > 0 && moved < 2.5);
+});
+
+test('Procedural character rig merges static geometry, keeps mobile triangle budget, and animates Walk/Run clips cleanly', () => {
+  const defaultRig = createCartoonCharacterFromSpec(DEFAULT_CHARACTER_SPEC);
+  let defaultMeshCount = 0;
+  let defaultTriangles = 0;
+  defaultRig.root.traverse((obj) => {
+    if ((obj as THREE.Mesh).isMesh) {
+      defaultMeshCount += 1;
+      const g = (obj as THREE.Mesh).geometry;
+      defaultTriangles += g.index ? g.index.count / 3 : g.attributes.position.count / 3;
+    }
+  });
+  assert.ok(defaultMeshCount <= 32, `Expected <= 32 merged meshes on default hero, got ${defaultMeshCount}`);
+  assert.ok(defaultTriangles <= 6500, `Expected <= 6500 triangles on default hero, got ${defaultTriangles}`);
+
+  const { root, clips } = createCartoonCharacterFromSpec({
+    ...DEFAULT_CHARACTER_SPEC,
+    hairStyle: 'short_spiky',
+    facialHair: 'mustache',
+    glasses: true,
+    accessory: 'crown',
+  });
+
+  let meshCount = 0;
+  let primaryShadowCasters = 0;
+  root.traverse((obj) => {
+    if ((obj as THREE.Mesh).isMesh) {
+      meshCount += 1;
+      if (obj.userData.shadowCasterRole === 'primary') {
+        primaryShadowCasters += 1;
+      }
+    }
+  });
+
+  // Merging reduces draw calls well below unmerged ~52 parts even with hair+mustache+glasses+crown
+  assert.ok(meshCount <= 34, `Expected <= 34 merged meshes with all extras, got ${meshCount}`);
+  assert.ok(primaryShadowCasters > 0 && primaryShadowCasters <= 14);
+
+  const requiredBones = [
+    'TorsoGroup',
+    'HeadGroup',
+    'JawGroup',
+    'LeftArmGroup',
+    'RightArmGroup',
+    'LeftLegGroup',
+    'RightLegGroup',
+  ];
+  for (const boneName of requiredBones) {
+    assert.ok(root.getObjectByName(boneName), `Missing bone group: ${boneName}`);
+  }
+
+  assert.equal(clips.length, 12);
+  for (const clip of clips) {
+    assert.ok(clip.duration > 0, `Expected positive duration for clip ${clip.name}`);
+  }
+
+  // Simulate Walk and Run AnimationMixer updates to confirm bone articulation moves smoothly without NaNs
+  const mixer = new THREE.AnimationMixer(root);
+  const walkClip = clips.find((c) => c.name === 'Walk');
+  const runClip = clips.find((c) => c.name === 'Run');
+  assert.ok(walkClip && runClip);
+
+  const walkAction = mixer.clipAction(walkClip);
+  walkAction.play();
+  mixer.update(0.125);
+  const leftLeg = root.getObjectByName('LeftLegGroup')!;
+  const rightLeg = root.getObjectByName('RightLegGroup')!;
+  assert.ok(Number.isFinite(leftLeg.quaternion.x) && Math.abs(leftLeg.quaternion.x) > 0.05);
+  assert.ok(Number.isFinite(rightLeg.quaternion.x) && Math.abs(rightLeg.quaternion.x) > 0.05);
+
+  walkAction.fadeOut(0.18);
+  const runAction = mixer.clipAction(runClip);
+  runAction.reset().fadeIn(0.18).play();
+  mixer.update(0.15);
+  assert.ok(Number.isFinite(leftLeg.quaternion.x));
+  mixer.uncacheRoot(root);
 });

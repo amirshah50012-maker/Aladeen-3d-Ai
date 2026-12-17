@@ -256,7 +256,7 @@ export function buildSkyDomeGroup(
     horizonColor = '#E0F2FE';
   }
 
-  const domeGeo = new THREE.SphereGeometry(34, 28, 18);
+  const domeGeo = new THREE.SphereGeometry(34, 18, 12);
   const domeMat = new THREE.ShaderMaterial({
     side: THREE.BackSide,
     depthWrite: false,
@@ -284,6 +284,7 @@ export function buildSkyDomeGroup(
     `,
   });
   const dome = new THREE.Mesh(domeGeo, domeMat);
+  dome.frustumCulled = false;
   skyGroup.add(dome);
 
   if (!isStudio && !isSpace && env !== 'classroom') {
@@ -291,24 +292,21 @@ export function buildSkyDomeGroup(
     const celestialColor = isNight ? 0xe2e8f0 : isSunset ? 0xfb923c : 0xfef08a;
     const celestialEmissive = isNight ? 0x94a3b8 : isSunset ? 0xf97316 : 0xfacc15;
     const sun = new THREE.Mesh(
-      new THREE.SphereGeometry(1.05, 18, 14),
-      new THREE.MeshStandardMaterial({
-        color: celestialColor,
-        emissive: celestialEmissive,
-        emissiveIntensity: 1.15,
-        roughness: 0.2,
-      }),
+      new THREE.SphereGeometry(1.05, 12, 10),
+      new THREE.MeshBasicMaterial({ color: celestialEmissive }),
     );
     sun.position.set(8.5, isSunset ? 4.2 : 8.5, -18);
+    void celestialColor;
     skyGroup.add(sun);
 
-    // Stylized puffy cartoon clouds
+    // Stylized puffy cartoon clouds sharing one unit sphere geometry
     const cloudColor = isNight ? 0x334155 : isSunset ? 0xfed7aa : 0xffffff;
     const cloudMat = new THREE.MeshStandardMaterial({
       color: cloudColor,
       roughness: 0.9,
       metalness: 0.0,
     });
+    const unitCloudPuffGeo = new THREE.SphereGeometry(1, 10, 8);
     const cloudClusters: Array<[number, number, number, number]> = [
       [-8.5, 6.4, -14, 1.0],
       [-0.5, 7.6, -16, 1.2],
@@ -324,9 +322,9 @@ export function buildSkyDomeGroup(
         [0.64, -0.08, -0.04, 0.56],
         [0.18, 0.28, 0, 0.48],
       ].forEach(([px, py, pz, r]) => {
-        const puff = new THREE.Mesh(new THREE.SphereGeometry(r, 12, 10), cloudMat);
+        const puff = new THREE.Mesh(unitCloudPuffGeo, cloudMat);
         puff.position.set(px, py, pz);
-        puff.scale.set(1.2, 0.85, 0.9);
+        puff.scale.set(1.2 * r, 0.85 * r, 0.9 * r);
         cloud.add(puff);
       });
       skyGroup.add(cloud);
@@ -371,15 +369,15 @@ export function buildEnvironmentPropGroup(
       roughness: 0.25,
     });
 
-    // Rolling horizon hills
+    const hillGeo = new THREE.SphereGeometry(1, 14, 10);
     [
       [-7.5, -10.5, 4.6, 1.8],
       [0.5, -12.0, 6.2, 2.2],
       [8.0, -10.2, 4.8, 1.9],
     ].forEach(([hx, hz, rad, sy]) => {
-      const hill = new THREE.Mesh(new THREE.SphereGeometry(rad, 18, 12), hillMat);
+      const hill = new THREE.Mesh(hillGeo, hillMat);
       hill.position.set(hx, -rad * 0.45 + sy * 0.35, hz);
-      hill.scale.set(1.3, 0.55, 0.8);
+      hill.scale.set(1.3 * rad, 0.55 * rad, 0.8 * rad);
       group.add(hill);
     });
 
@@ -387,6 +385,12 @@ export function buildEnvironmentPropGroup(
     lane.position.set(0, 0.012, 0.2);
     lane.receiveShadow = true;
     group.add(lane);
+
+    const cottageBodyGeo = new THREE.BoxGeometry(2.1, 1.45, 1.8);
+    const cottageRoofGeo = new THREE.ConeGeometry(1.75, 0.95, 4);
+    const cottageChimneyGeo = new THREE.BoxGeometry(0.28, 0.55, 0.28);
+    const cottageDoorGeo = new THREE.BoxGeometry(0.45, 0.82, 0.08);
+    const cottageWinGeo = new THREE.BoxGeometry(0.32, 0.34, 0.08);
 
     [
       [-3.5, -3.7, 0.16, wallMat],
@@ -396,29 +400,26 @@ export function buildEnvironmentPropGroup(
       cottage.position.set(hx as number, 0, hz as number);
       cottage.rotation.y = rot as number;
 
-      const body = new THREE.Mesh(new THREE.BoxGeometry(2.1, 1.45, 1.8), wMat as THREE.Material);
+      const body = new THREE.Mesh(cottageBodyGeo, wMat as THREE.Material);
       body.position.y = 0.725;
-      body.castShadow = true;
       body.receiveShadow = true;
       cottage.add(body);
 
-      const roof = new THREE.Mesh(new THREE.ConeGeometry(1.75, 0.95, 4), roofMat);
+      const roof = new THREE.Mesh(cottageRoofGeo, roofMat);
       roof.position.y = 1.9;
       roof.rotation.y = Math.PI / 4;
-      roof.castShadow = true;
       cottage.add(roof);
 
-      const chimney = new THREE.Mesh(new THREE.BoxGeometry(0.28, 0.55, 0.28), doorMat);
+      const chimney = new THREE.Mesh(cottageChimneyGeo, doorMat);
       chimney.position.set(0.55, 2.08, -0.35);
-      chimney.castShadow = true;
       cottage.add(chimney);
 
-      const door = new THREE.Mesh(new THREE.BoxGeometry(0.45, 0.82, 0.08), doorMat);
+      const door = new THREE.Mesh(cottageDoorGeo, doorMat);
       door.position.set(0, 0.41, 0.91);
       cottage.add(door);
 
       [-0.58, 0.58].forEach((wx) => {
-        const win = new THREE.Mesh(new THREE.BoxGeometry(0.32, 0.34, 0.08), winGlowMat);
+        const win = new THREE.Mesh(cottageWinGeo, winGlowMat);
         win.position.set(wx, 0.86, 0.91);
         cottage.add(win);
       });
@@ -426,13 +427,14 @@ export function buildEnvironmentPropGroup(
       group.add(cottage);
     });
 
+    const treeTrunkGeo = new THREE.CylinderGeometry(0.14, 0.2, 1.2, 8);
+    const treeLeafGeo = new THREE.DodecahedronGeometry(0.75, 1);
     [-5.2, 0.0, 5.3].forEach((tx) => {
-      const trunk = new THREE.Mesh(new THREE.CylinderGeometry(0.14, 0.2, 1.2, 8), doorMat);
+      const trunk = new THREE.Mesh(treeTrunkGeo, doorMat);
       trunk.position.set(tx, 0.6, -4.7);
       group.add(trunk);
-      const leaves = new THREE.Mesh(new THREE.DodecahedronGeometry(0.75, 1), treeLeafMat);
+      const leaves = new THREE.Mesh(treeLeafGeo, treeLeafMat);
       leaves.position.set(tx, 1.65, -4.7);
-      leaves.castShadow = true;
       group.add(leaves);
     });
   } else if (env === 'bazaar') {
@@ -444,56 +446,51 @@ export function buildEnvironmentPropGroup(
       emissiveIntensity: isNight ? 1.1 : 0.45,
       roughness: 0.2,
     });
-    const awningColors = [0xdc2626, 0x2563eb, 0x16a34a, 0xd97706];
-    const crateColors = [0xf59e0b, 0xef4444, 0x22c55e, 0xa855f7];
+    const awningMats = [0xdc2626, 0x2563eb, 0x16a34a, 0xd97706].map(
+      (c) => new THREE.MeshStandardMaterial({ color: c, roughness: 0.65 }),
+    );
+    const crateMats = [0xf59e0b, 0xef4444, 0x22c55e, 0xa855f7].map(
+      (c) => new THREE.MeshStandardMaterial({ color: c, roughness: 0.65 }),
+    );
 
     const cobble = new THREE.Mesh(new THREE.BoxGeometry(15, 0.025, 2.4), roadMat);
     cobble.position.set(0, 0.012, 0.1);
     cobble.receiveShadow = true;
     group.add(cobble);
 
+    const counterGeo = new THREE.BoxGeometry(1.75, 0.72, 0.95);
+    const goodsGeo = new THREE.BoxGeometry(0.32, 0.22, 0.32);
+    const postGeo = new THREE.CylinderGeometry(0.05, 0.05, 1.7, 8);
+    const awningGeo = new THREE.BoxGeometry(1.9, 0.14, 1.25);
+    const lanternGeo = new THREE.SphereGeometry(0.12, 8, 6);
+
     [-3.6, -1.2, 1.2, 3.6].forEach((sx, idx) => {
       const stall = new THREE.Group();
       stall.position.set(sx, 0, -3.2);
 
-      const counter = new THREE.Mesh(new THREE.BoxGeometry(1.75, 0.72, 0.95), woodMat);
+      const counter = new THREE.Mesh(counterGeo, woodMat);
       counter.position.y = 0.36;
-      counter.castShadow = true;
+      counter.receiveShadow = true;
       stall.add(counter);
 
-      // Goods / crates on counter
       [-0.45, 0, 0.45].forEach((gx, gIdx) => {
-        const goods = new THREE.Mesh(
-          new THREE.BoxGeometry(0.32, 0.22, 0.32),
-          new THREE.MeshStandardMaterial({
-            color: crateColors[(idx + gIdx) % crateColors.length],
-            roughness: 0.65,
-          }),
-        );
+        const goods = new THREE.Mesh(goodsGeo, crateMats[(idx + gIdx) % crateMats.length]);
         goods.position.set(gx, 0.83, 0.08);
-        goods.castShadow = true;
         stall.add(goods);
       });
 
       [-0.78, 0.78].forEach((px) => {
-        const post = new THREE.Mesh(new THREE.CylinderGeometry(0.05, 0.05, 1.7, 8), woodMat);
+        const post = new THREE.Mesh(postGeo, woodMat);
         post.position.set(px, 0.85, 0.38);
         stall.add(post);
       });
 
-      const awning = new THREE.Mesh(
-        new THREE.BoxGeometry(1.9, 0.14, 1.25),
-        new THREE.MeshStandardMaterial({
-          color: awningColors[idx % awningColors.length],
-          roughness: 0.65,
-        }),
-      );
+      const awning = new THREE.Mesh(awningGeo, awningMats[idx % awningMats.length]);
       awning.position.set(0, 1.72, 0.1);
       awning.rotation.x = 0.22;
-      awning.castShadow = true;
       stall.add(awning);
 
-      const lantern = new THREE.Mesh(new THREE.SphereGeometry(0.12, 10, 8), lanternMat);
+      const lantern = new THREE.Mesh(lanternGeo, lanternMat);
       lantern.position.set(0, 1.48, 0.56);
       stall.add(lantern);
 
@@ -516,46 +513,47 @@ export function buildEnvironmentPropGroup(
       [4.2, -0.2, 1.15],
     ];
 
+    const trunkGeo = new THREE.CylinderGeometry(0.16, 0.24, 1.35, 8);
+    const cone1Geo = new THREE.ConeGeometry(0.95, 1.4, 8);
+    const cone2Geo = new THREE.ConeGeometry(0.72, 1.15, 8);
+
     treePositions.forEach(([x, z, sc], idx) => {
       const tree = new THREE.Group();
       tree.position.set(x, 0, z);
       tree.scale.setScalar(sc);
 
-      const trunk = new THREE.Mesh(new THREE.CylinderGeometry(0.16, 0.24, 1.35, 10), trunkMat);
+      const trunk = new THREE.Mesh(trunkGeo, trunkMat);
       trunk.position.y = 0.675;
-      trunk.castShadow = true;
       tree.add(trunk);
 
       const tierMat = idx % 2 === 0 ? leafDark : leafBright;
-      const cone1 = new THREE.Mesh(new THREE.ConeGeometry(0.95, 1.4, 10), tierMat);
+      const cone1 = new THREE.Mesh(cone1Geo, tierMat);
       cone1.position.y = 1.6;
-      cone1.castShadow = true;
       tree.add(cone1);
 
-      const cone2 = new THREE.Mesh(new THREE.ConeGeometry(0.72, 1.15, 10), leafBright);
+      const cone2 = new THREE.Mesh(cone2Geo, leafBright);
       cone2.position.y = 2.35;
-      cone2.castShadow = true;
       tree.add(cone2);
 
       group.add(tree);
     });
 
-    // Stepping stones & boulders
+    const stoneGeo = new THREE.CylinderGeometry(0.28, 0.3, 0.04, 10);
     for (let i = -2; i <= 2; i++) {
-      const stone = new THREE.Mesh(new THREE.CylinderGeometry(0.28, 0.3, 0.04, 12), pathMat);
+      const stone = new THREE.Mesh(stoneGeo, pathMat);
       stone.position.set(i * 0.85, 0.02, 0.75 + Math.sin(i) * 0.15);
       stone.receiveShadow = true;
       group.add(stone);
     }
 
+    const rockGeo = new THREE.DodecahedronGeometry(1, 0);
     [
       [-2.5, -1.8, 0.45],
       [2.8, -2.1, 0.55],
     ].forEach(([rx, rz, r]) => {
-      const rock = new THREE.Mesh(new THREE.DodecahedronGeometry(r, 0), rockMat);
+      const rock = new THREE.Mesh(rockGeo, rockMat);
       rock.position.set(rx, r * 0.45, rz);
-      rock.scale.set(1.2, 0.75, 1);
-      rock.castShadow = true;
+      rock.scale.set(1.2 * r, 0.75 * r, r);
       group.add(rock);
     });
   } else if (env === 'city') {
@@ -567,16 +565,19 @@ export function buildEnvironmentPropGroup(
       emissiveIntensity: isNight ? 0.85 : 0.2,
       roughness: 0.25,
     });
-    const buildingColors = [0x334155, 0x1e3a8a, 0x475569, 0x0f766e, 0x3b0764];
+    const poleMat = new THREE.MeshStandardMaterial({ color: 0x64748b, metalness: 0.7, roughness: 0.3 });
+    const buildingMats = [0x334155, 0x1e3a8a, 0x475569, 0x0f766e, 0x3b0764].map(
+      (c) => new THREE.MeshStandardMaterial({ color: c, roughness: 0.72 }),
+    );
 
-    // Road stripe
     const road = new THREE.Mesh(new THREE.BoxGeometry(14, 0.02, 2.2), roadMat);
     road.position.set(0, 0.01, 0.2);
     road.receiveShadow = true;
     group.add(road);
 
+    const dashGeo = new THREE.BoxGeometry(0.9, 0.025, 0.14);
     for (let i = -5; i <= 5; i += 2) {
-      const dash = new THREE.Mesh(new THREE.BoxGeometry(0.9, 0.025, 0.14), stripeMat);
+      const dash = new THREE.Mesh(dashGeo, stripeMat);
       dash.position.set(i, 0.018, 0.2);
       group.add(dash);
     }
@@ -589,37 +590,33 @@ export function buildEnvironmentPropGroup(
       [4.3, -3.2, 1.6, 3.6, 1.5],
     ];
 
+    const unitBoxGeo = new THREE.BoxGeometry(1, 1, 1);
+    const winGeo = new THREE.BoxGeometry(0.32, 0.36, 0.05);
+
     buildings.forEach(([bx, bz, bw, bh, bd], idx) => {
-      const bMat = new THREE.MeshStandardMaterial({
-        color: buildingColors[idx % buildingColors.length],
-        roughness: 0.72,
-      });
-      const b = new THREE.Mesh(new THREE.BoxGeometry(bw, bh, bd), bMat);
+      const b = new THREE.Mesh(unitBoxGeo, buildingMats[idx % buildingMats.length]);
       b.position.set(bx, bh / 2, bz);
-      b.castShadow = true;
+      b.scale.set(bw, bh, bd);
       b.receiveShadow = true;
       group.add(b);
 
-      // Lit window grid on front facade
       for (let row = 0; row < 3; row++) {
         for (let col = -1; col <= 1; col += 2) {
-          const win = new THREE.Mesh(new THREE.BoxGeometry(0.32, 0.36, 0.05), windowMat);
+          const win = new THREE.Mesh(winGeo, windowMat);
           win.position.set(bx + col * 0.38, 1.0 + row * 0.95, bz + bd / 2 + 0.01);
           group.add(win);
         }
       }
     });
 
-    // Streetlamps
+    const poleGeo = new THREE.CylinderGeometry(0.04, 0.05, 2.5, 8);
+    const bulbGeo = new THREE.SphereGeometry(0.14, 8, 8);
     [-2.4, 2.4].forEach((lx) => {
-      const pole = new THREE.Mesh(
-        new THREE.CylinderGeometry(0.04, 0.05, 2.5, 8),
-        new THREE.MeshStandardMaterial({ color: 0x64748b, metalness: 0.7, roughness: 0.3 }),
-      );
+      const pole = new THREE.Mesh(poleGeo, poleMat);
       pole.position.set(lx, 1.25, -1.5);
       group.add(pole);
 
-      const bulb = new THREE.Mesh(new THREE.SphereGeometry(0.14, 10, 10), windowMat);
+      const bulb = new THREE.Mesh(bulbGeo, windowMat);
       bulb.position.set(lx, 2.55, -1.5);
       group.add(bulb);
     });
@@ -631,15 +628,15 @@ export function buildEnvironmentPropGroup(
     const pyramid = new THREE.Mesh(new THREE.ConeGeometry(2.3, 2.8, 4), pyramidMat);
     pyramid.position.set(-2.5, 1.4, -4.5);
     pyramid.rotation.y = Math.PI / 4;
-    pyramid.castShadow = true;
     group.add(pyramid);
 
-    const dune = new THREE.Mesh(new THREE.SphereGeometry(2.8, 18, 12), sandMat);
+    const dune = new THREE.Mesh(new THREE.SphereGeometry(2.8, 14, 10), sandMat);
     dune.position.set(2.8, -1.2, -4.2);
     dune.scale.set(1.5, 0.7, 1.0);
     group.add(dune);
 
-    // Stylized Cacti
+    const stemGeo = new THREE.CapsuleGeometry(0.14, 1.0, 4, 8);
+    const armGeo = new THREE.CapsuleGeometry(0.09, 0.4, 4, 8);
     [
       [-2.8, -1.9, 1.0],
       [2.5, -2.2, 0.85],
@@ -647,12 +644,11 @@ export function buildEnvironmentPropGroup(
       const cactus = new THREE.Group();
       cactus.position.set(cx, 0, cz);
       cactus.scale.setScalar(sc);
-      const stem = new THREE.Mesh(new THREE.CapsuleGeometry(0.14, 1.0, 6, 10), cactusMat);
+      const stem = new THREE.Mesh(stemGeo, cactusMat);
       stem.position.y = 0.65;
-      stem.castShadow = true;
       cactus.add(stem);
 
-      const arm = new THREE.Mesh(new THREE.CapsuleGeometry(0.09, 0.4, 6, 8), cactusMat);
+      const arm = new THREE.Mesh(armGeo, cactusMat);
       arm.position.set(0.22, 0.75, 0);
       arm.rotation.z = -0.5;
       cactus.add(arm);
@@ -663,14 +659,11 @@ export function buildEnvironmentPropGroup(
     const roofMat = new THREE.MeshStandardMaterial({ color: 0x2563eb, roughness: 0.55 });
     const bannerMat = new THREE.MeshStandardMaterial({ color: 0xf59e0b, roughness: 0.6 });
 
-    // Gate wall
     const wall = new THREE.Mesh(new THREE.BoxGeometry(6.2, 2.6, 0.8), stoneMat);
     wall.position.set(0, 1.3, -3.6);
-    wall.castShadow = true;
     wall.receiveShadow = true;
     group.add(wall);
 
-    // Archway door
     const door = new THREE.Mesh(
       new THREE.BoxGeometry(1.4, 1.7, 0.85),
       new THREE.MeshStandardMaterial({ color: 0x451a03, roughness: 0.9 }),
@@ -678,19 +671,19 @@ export function buildEnvironmentPropGroup(
     door.position.set(0, 0.85, -3.58);
     group.add(door);
 
-    // Twin towers
+    const towerGeo = new THREE.CylinderGeometry(0.75, 0.85, 4.0, 10);
+    const towerRoofGeo = new THREE.ConeGeometry(0.95, 1.3, 10);
+    const bannerGeo = new THREE.BoxGeometry(0.35, 1.1, 0.05);
     [-2.9, 2.9].forEach((tx) => {
-      const tower = new THREE.Mesh(new THREE.CylinderGeometry(0.75, 0.85, 4.0, 12), stoneMat);
+      const tower = new THREE.Mesh(towerGeo, stoneMat);
       tower.position.set(tx, 2.0, -3.4);
-      tower.castShadow = true;
       group.add(tower);
 
-      const roof = new THREE.Mesh(new THREE.ConeGeometry(0.95, 1.3, 12), roofMat);
+      const roof = new THREE.Mesh(towerRoofGeo, roofMat);
       roof.position.set(tx, 4.65, -3.4);
-      roof.castShadow = true;
       group.add(roof);
 
-      const banner = new THREE.Mesh(new THREE.BoxGeometry(0.35, 1.1, 0.05), bannerMat);
+      const banner = new THREE.Mesh(bannerGeo, bannerMat);
       banner.position.set(tx, 2.3, -2.55);
       group.add(banner);
     });
@@ -707,42 +700,41 @@ export function buildEnvironmentPropGroup(
       roughness: 0.2,
     });
 
-    const ring = new THREE.Mesh(new THREE.TorusGeometry(2.3, 0.08, 10, 40), crystalMat);
+    const ring = new THREE.Mesh(new THREE.TorusGeometry(2.3, 0.08, 8, 28), crystalMat);
     ring.rotation.x = Math.PI / 2;
     ring.position.y = 0.04;
     group.add(ring);
 
-    // Floating sci-fi monoliths
+    const pillarGeo = new THREE.BoxGeometry(0.55, 2.2, 0.55);
+    const orbGeo = new THREE.OctahedronGeometry(0.28, 0);
     [-2.8, 2.8].forEach((px, idx) => {
-      const pillar = new THREE.Mesh(new THREE.BoxGeometry(0.55, 2.2, 0.55), deckMat);
+      const pillar = new THREE.Mesh(pillarGeo, deckMat);
       pillar.position.set(px, 1.1, -2.8);
       pillar.rotation.y = idx === 0 ? 0.3 : -0.3;
       group.add(pillar);
 
-      const orb = new THREE.Mesh(new THREE.OctahedronGeometry(0.28, 0), crystalMat);
+      const orb = new THREE.Mesh(orbGeo, crystalMat);
       orb.position.set(px, 2.55, -2.8);
       group.add(orb);
     });
 
-    // Distant ringed planet
     const planet = new THREE.Mesh(
-      new THREE.SphereGeometry(1.1, 20, 16),
+      new THREE.SphereGeometry(1.1, 14, 10),
       new THREE.MeshStandardMaterial({ color: 0x6366f1, roughness: 0.6 }),
     );
     planet.position.set(2.4, 3.3, -7.5);
     group.add(planet);
 
     const pRing = new THREE.Mesh(
-      new THREE.TorusGeometry(1.75, 0.09, 8, 32),
+      new THREE.TorusGeometry(1.75, 0.09, 6, 22),
       new THREE.MeshStandardMaterial({ color: 0x38bdf8, roughness: 0.4 }),
     );
     pRing.position.copy(planet.position);
     pRing.rotation.set(1.2, 0.3, 0.2);
     group.add(pRing);
 
-    // Starfield
-    const starPositions = new Float32Array(120 * 3);
-    for (let i = 0; i < 120; i++) {
+    const starPositions = new Float32Array(90 * 3);
+    for (let i = 0; i < 90; i++) {
       starPositions[i * 3] = (Math.sin(i * 19.3) * 0.5) * 26;
       starPositions[i * 3 + 1] = 1.5 + Math.abs(Math.cos(i * 7.1)) * 10;
       starPositions[i * 3 + 2] = -3 - Math.abs(Math.sin(i * 11.7)) * 12;
@@ -773,13 +765,20 @@ export function buildEnvironmentPropGroup(
     board.position.set(0, 2.0, -3.05);
     group.add(board);
 
+    const deskGeo = new THREE.BoxGeometry(1.0, 0.65, 0.65);
     [-2.2, 2.2].forEach((dx) => {
-      const desk = new THREE.Mesh(new THREE.BoxGeometry(1.0, 0.65, 0.65), deskMat);
+      const desk = new THREE.Mesh(deskGeo, deskMat);
       desk.position.set(dx, 0.325, -2.1);
-      desk.castShadow = true;
       group.add(desk);
     });
   }
+
+  group.traverse((obj) => {
+    if (obj !== group) {
+      obj.updateMatrix();
+      obj.matrixAutoUpdate = false;
+    }
+  });
 
   return group;
 }

@@ -6,6 +6,7 @@ import type {
   StudioSettings,
 } from '../types/studio';
 import { CHARACTER_PRESETS } from '../three/cartoonCharacterBuilder';
+import { detectDefaultGraphicsQuality } from '../three/graphicsProfiles';
 import { createPropObjectData } from '../three/propsBuilder';
 import { SAMPLE_STORIES, directStoryOffline } from './storySplitter';
 
@@ -29,6 +30,7 @@ export const DEFAULT_STUDIO_SETTINGS: StudioSettings = {
   language: 'auto',
   resolution: '720p',
   fps: 24,
+  graphicsQuality: detectDefaultGraphicsQuality(),
   autosave: true,
 };
 
@@ -270,7 +272,14 @@ export function loadStudioSettings(): StudioSettings {
   try {
     const raw = localStorage.getItem(SETTINGS_KEY);
     if (!raw) return DEFAULT_STUDIO_SETTINGS;
-    return { ...DEFAULT_STUDIO_SETTINGS, ...(JSON.parse(raw) as Partial<StudioSettings>) };
+    const parsed = JSON.parse(raw) as Partial<StudioSettings>;
+    const validQuality =
+      parsed.graphicsQuality === 'low' ||
+      parsed.graphicsQuality === 'medium' ||
+      parsed.graphicsQuality === 'high'
+        ? parsed.graphicsQuality
+        : DEFAULT_STUDIO_SETTINGS.graphicsQuality;
+    return { ...DEFAULT_STUDIO_SETTINGS, ...parsed, graphicsQuality: validQuality };
   } catch {
     return DEFAULT_STUDIO_SETTINGS;
   }

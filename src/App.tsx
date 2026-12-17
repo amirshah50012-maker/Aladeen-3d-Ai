@@ -1558,6 +1558,12 @@ export default function App() {
               isStoryPlaying={isStoryPlaying}
               sceneDurationSec={activeScene?.duration ?? 5}
               modelStats={modelStats}
+              graphicsQuality={settings.graphicsQuality}
+              onGraphicsQualityChange={(quality) => {
+                const next = { ...settings, graphicsQuality: quality };
+                setSettings(next);
+                saveStudioSettings(next);
+              }}
               onSelectTarget={(t) => {
                 setSelectedTarget(t);
                 if (t?.kind === 'prop') setRightSection('object');

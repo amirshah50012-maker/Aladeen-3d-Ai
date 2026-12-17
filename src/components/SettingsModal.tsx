@@ -1,5 +1,6 @@
-import { CheckCircle2, Settings, ShieldCheck, Trash2, WifiOff, X } from 'lucide-react';
-import type { StudioSettings, VoiceOption } from '../types/studio';
+import { CheckCircle2, Gauge, Settings, ShieldCheck, Trash2, WifiOff, X } from 'lucide-react';
+import type { GraphicsQuality, StudioSettings, VoiceOption } from '../types/studio';
+import { GRAPHICS_PROFILES, GRAPHICS_QUALITY_ORDER } from '../three/graphicsProfiles';
 
 interface SettingsModalProps {
   open: boolean;
@@ -161,6 +162,42 @@ export function SettingsModal({
                 </select>
               </div>
             </div>
+          </div>
+
+          {/* 3D Viewport Graphics Performance Mode */}
+          <div className="rounded-xl bg-[#060A13] border border-white/10 p-3 space-y-2">
+            <div className="flex items-center justify-between gap-2">
+              <span className="font-semibold text-slate-200 flex items-center gap-1.5">
+                <Gauge className="w-4 h-4 text-cyan-400" />
+                3D Viewport Graphics Mode
+              </span>
+              <span className="text-[10px] font-medium text-cyan-300">
+                {GRAPHICS_PROFILES[settings.graphicsQuality].label}
+              </span>
+            </div>
+            <div className="grid grid-cols-3 gap-1.5">
+              {GRAPHICS_QUALITY_ORDER.map((qId: GraphicsQuality) => {
+                const profile = GRAPHICS_PROFILES[qId];
+                const active = settings.graphicsQuality === qId;
+                return (
+                  <button
+                    key={qId}
+                    type="button"
+                    onClick={() => onUpdateSettings({ graphicsQuality: qId })}
+                    className={`min-h-[36px] px-2 rounded-lg border text-[11px] font-semibold transition-colors ${
+                      active
+                        ? 'bg-cyan-500/20 border-cyan-400 text-cyan-200'
+                        : 'bg-slate-900/70 border-white/10 text-slate-300 hover:bg-slate-800'
+                    }`}
+                  >
+                    {profile.shortLabel}
+                  </button>
+                );
+              })}
+            </div>
+            <p className="text-[11px] text-slate-400 leading-relaxed">
+              {GRAPHICS_PROFILES[settings.graphicsQuality].description}
+            </p>
           </div>
 
           <label className="flex items-center justify-between rounded-xl bg-slate-900/75 border border-white/10 px-3 py-2.5 cursor-pointer">
