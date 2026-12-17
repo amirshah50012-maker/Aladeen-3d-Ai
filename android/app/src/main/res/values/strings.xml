@@ -1,0 +1,7 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="app_name">Aladeen 3D Studio</string>
+    <string name="title_activity_main">Aladeen 3D Studio</string>
+    <string name="package_name">com.aladeen.studio3d</string>
+    <string name="custom_url_scheme">com.aladeen.studio3d</string>
+</resources>
